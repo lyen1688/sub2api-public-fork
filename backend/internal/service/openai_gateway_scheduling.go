@@ -1147,6 +1147,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			"model", requestedModel)
 		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
+	channelMapping, routingModel := resolveChannelMappingForRouting(ctx, s.channelService, groupID, requestedModel)
+	ctx = s.withOpenAIProfitControlGateForModel(ctx, groupID, profitControlBillingModel(channelMapping.BillingModelSource, requestedModel, routingModel))
+	ctx = withProfitControlChannelMappingProtection(ctx, channelMapping.BillingModelSource, requestedModel, routingModel, channelMapping.Mapped, s.resolver, s.channelService, groupID)
 
 	cfg := s.schedulingConfig()
 	preferLowUpstreamRate := useUpstreamTokenCost && s.isOpenAILowUpstreamRatePriorityEnabled(ctx)

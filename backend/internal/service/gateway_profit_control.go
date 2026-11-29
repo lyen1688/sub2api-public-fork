@@ -11,10 +11,14 @@ import (
 // token requests. This keeps media, metadata, and models-list paths outside
 // the profit-control surface by construction.
 func (s *GatewayService) withGatewayProfitControlGate(ctx context.Context, groupID *int64) context.Context {
+	return s.withGatewayProfitControlGateForModel(ctx, groupID, "")
+}
+
+func (s *GatewayService) withGatewayProfitControlGateForModel(ctx context.Context, groupID *int64, model string) context.Context {
 	if _, ok := gatewayTokenRequestPricingAtFromContext(ctx); !ok || groupID == nil || *groupID <= 0 {
 		return ctx
 	}
-	if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil && existing.groupID == *groupID {
+	if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil && existing.groupID == *groupID && (model == "" || existing.model == model) {
 		return ctx
 	}
 
@@ -37,18 +41,39 @@ func (s *GatewayService) withGatewayProfitControlGate(ctx context.Context, group
 		}
 	}
 
-	downstream := billingGroup.RateMultiplier
+	groupRate := billingGroup.RateMultiplier
 	if userID, _ := ctx.Value(ctxkey.UserID).(int64); userID > 0 {
-		downstream = s.ResolveUserGroupRateMultiplier(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
+		groupRate = s.ResolveUserGroupRateMultiplier(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
 	}
-	downstream *= billingGroup.PeakMultiplierAt(pricingAt)
-	threshold := clampProfitControlThreshold(downstream * (1 - group.ProfitMinMargin - group.ProfitSafetyBuffer))
+	peakRate := billingGroup.PeakMultiplierAt(pricingAt)
+	baseGroupRate := groupRate
+	basePeakRate := peakRate
+	// 模型级独立倍率优先级高于用户/分组默认倍率且不叠加高峰倍率，利润准入必须与实际结算同源，防止亏损放行。
+	if modelOverride, ok := billingGroup.LookupModelRateMultiplier(model); ok {
+		groupRate = modelOverride
+		peakRate = 1.0
+	}
+	marginFactor := 1 - group.ProfitMinMargin - group.ProfitSafetyBuffer
 
+	minOverride := -1.0
+	if minOv, _, hasOv := GroupMinMaxModelRateMultipliers(billingGroup); hasOv {
+		minOverride = minOv
+	}
 	gate := &openAIProfitControlGate{
-		groupID:   group.ID,
-		platform:  group.Platform,
-		threshold: threshold,
-		pricingAt: pricingAt,
+		groupID:              group.ID,
+		platform:             group.Platform,
+		threshold:            clampProfitControlThreshold(groupRate * peakRate * marginFactor),
+		pricingAt:            pricingAt,
+		model:                model,
+		groupRate:            groupRate,
+		peakRate:             peakRate,
+		baseGroupRate:        baseGroupRate,
+		basePeakRate:         basePeakRate,
+		hasBaseRates:         true,
+		marginFactor:         marginFactor,
+		billingGroupID:       billingGroup.ID,
+		billingGroup:         billingGroup,
+		minModelRateOverride: minOverride,
 	}
 	openAIProfitControlObserverInstance.recordInstall(gate.groupID, gate.platform, gate.threshold)
 	return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, gate)

@@ -1702,9 +1702,11 @@ type CostInput struct {
 	GroupID                   *int64 // 用于渠道定价查找
 	Group                     *Group
 	Tokens                    UsageTokens
-	RequestCount              int     // 按次计费时使用
-	UsageUnits                float64 // 音频等连续计量单位（分钟/小时/百万字符）
-	SizeTier                  string  // 按次/图片模式的层级标签（"1K","2K","4K","HD" 等）
+	RequestCount              int      // 按次计费时使用（图片模式下为输出图张数）
+	InputImageCount           int      // 图片模式两段式计费的输入参考图张数
+	OutputImageSizes          []string // 图片模式每张输出图的实际尺寸（支持图层拆分/多图混合分辨率逐张累加计费）
+	UsageUnits                float64  // 音频等连续计量单位（分钟/小时/百万字符）
+	SizeTier                  string   // 按次/图片模式的层级标签（"1K","1.5K","2K","3K","4K","HD" 等）
 	RateMultiplier            float64
 	PricingAt                 time.Time             // 渠道分时定价使用的计费时刻
 	ServiceTier               string                // "priority","flex","" 等
@@ -2035,12 +2037,13 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	}
 
 	var unitPrice float64
+	var matched bool
 
 	if input.SizeTier != "" {
-		unitPrice = input.Resolver.GetRequestTierPrice(resolved, input.SizeTier)
+		unitPrice, matched = input.Resolver.LookupRequestTierPrice(resolved, input.SizeTier)
 	}
 
-	if unitPrice == 0 {
+	if !matched && (resolved.Mode != BillingModeImage || !hasImagePixelIntervals(resolved.RequestTiers)) {
 		totalContext := input.Tokens.InputTokens + input.Tokens.CacheCreationTokens + input.Tokens.CacheReadTokens
 		unitPrice = input.Resolver.GetRequestTierPriceByContext(resolved, totalContext)
 	}
@@ -2048,6 +2051,11 @@ func (s *BillingService) calculatePerRequestCost(resolved *ResolvedPricing, inpu
 	// 回退到默认按次价格
 	if unitPrice == 0 {
 		unitPrice = resolved.DefaultPerRequestPrice
+	}
+
+	if resolved.Mode == BillingModeImage &&
+		(resolved.PerInputImagePrice != nil || len(input.OutputImageSizes) > 0 || hasImagePixelIntervals(resolved.RequestTiers)) {
+		return calculateTwoStageImageCost(resolved, input, unitPrice, units), nil
 	}
 
 	totalCost := unitPrice * units
@@ -2321,10 +2329,13 @@ const (
 
 	defaultGrokImagineImagePrice1K        = 0.02
 	defaultGrokImagineImagePrice2K        = 0.02
+	defaultGrokImagineImagePrice4K        = 0.3
 	defaultGrokImagineImageQualityPrice1K = 0.05
 	defaultGrokImagineImageQualityPrice2K = 0.07
+	defaultGrokImagineImageQualityPrice4K = 0.3
 	defaultGrokImagineImage20Price1K      = 0.06 // default quality is Medium
 	defaultGrokImagineImage20Price2K      = 0.08
+	defaultGrokImagineImage20Price4K      = 0.3
 
 	// 视频默认价为 xAI 官方**每秒**输出价格（USD/s），总价 = 每秒价 × 时长（秒）。
 	defaultGrokImagineVideoPrice480P    = 0.05
@@ -2559,6 +2570,9 @@ func (s *BillingService) getDefaultImagePrice(model string, imageSize string) fl
 	if price, ok := getDefaultGrokImagineImagePrice(model, imageSize); ok {
 		return price
 	}
+	if price, ok := getDefaultSeedreamImagePrice(model, imageSize); ok {
+		return price
+	}
 
 	basePrice := 0.0
 
@@ -2606,29 +2620,34 @@ func getDefaultGrokImagineImagePrice(model string, imageSize string) (float64, b
 			imageSize,
 			defaultGrokImagineImage20Price1K,
 			defaultGrokImagineImage20Price2K,
+			defaultGrokImagineImage20Price4K,
 		), true
 	case "grok-imagine-image-quality":
 		return getGrokImagineImageTierPrice(
 			imageSize,
 			defaultGrokImagineImageQualityPrice1K,
 			defaultGrokImagineImageQualityPrice2K,
+			defaultGrokImagineImageQualityPrice4K,
 		), true
 	case "grok-imagine", "grok-imagine-image", "grok-imagine-edit":
 		return getGrokImagineImageTierPrice(
 			imageSize,
 			defaultGrokImagineImagePrice1K,
 			defaultGrokImagineImagePrice2K,
+			defaultGrokImagineImagePrice4K,
 		), true
 	default:
 		return 0, false
 	}
 }
 
-func getGrokImagineImageTierPrice(imageSize string, price1K float64, price2K float64) float64 {
+func getGrokImagineImageTierPrice(imageSize string, price1K, price2K, price4K float64) float64 {
 	switch NormalizeImageBillingTierOrDefault(imageSize) {
 	case ImageBillingSize1K:
 		return price1K
-	case ImageBillingSize2K, ImageBillingSize4K:
+	case ImageBillingSize4K:
+		return price4K
+	case ImageBillingSize2K:
 		return price2K
 	default:
 		return price2K

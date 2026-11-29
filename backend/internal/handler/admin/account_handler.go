@@ -1274,10 +1274,15 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
-	// Optional media for Grok (and future) real generation tests.
+	// Optional media & generation options for Grok / Seedream real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
-	ImageDataURL string `json:"image_data_url"`
-	AudioDataURL string `json:"audio_data_url"`
+	ImageDataURL   string `json:"image_data_url"`
+	AudioDataURL   string `json:"audio_data_url"`
+	ImageSize      string `json:"image_size"`
+	OutputFormat   string `json:"output_format"`
+	ResponseFormat string `json:"response_format"`
+	Watermark      *bool  `json:"watermark"`
+	Stream         bool   `json:"stream"`
 }
 
 type SyncFromCRSRequest struct {
@@ -1308,8 +1313,13 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	_ = c.ShouldBindJSON(&req)
 
 	opts := service.AccountTestOptions{
-		ImageDataURL: req.ImageDataURL,
-		AudioDataURL: req.AudioDataURL,
+		ImageDataURL:   req.ImageDataURL,
+		AudioDataURL:   req.AudioDataURL,
+		ImageSize:      req.ImageSize,
+		OutputFormat:   req.OutputFormat,
+		ResponseFormat: req.ResponseFormat,
+		Watermark:      req.Watermark,
+		Stream:         req.Stream,
 	}
 
 	// Use AccountTestService to test the account with SSE streaming
@@ -2972,6 +2982,24 @@ func (h *AccountHandler) respondAvailableModels(c *gin.Context, account *service
 	// TypeSafe accounts serve only the native System One model.
 	if account.IsTypeSafe() {
 		response.Success(c, []claude.Model{{ID: typesafe.JevLatestModel, Type: "model", DisplayName: typesafe.JevLatestModel}})
+		return
+	}
+
+	if provider, ok := service.LookupMediaProvider(account.Platform); ok {
+		mapping := account.GetModelMapping()
+		ids := provider.DefaultModels()
+		if len(mapping) > 0 {
+			ids = make([]string, 0, len(mapping))
+			for k := range mapping {
+				ids = append(ids, k)
+			}
+			sort.Strings(ids)
+		}
+		models := make([]claude.Model, 0, len(ids))
+		for _, id := range ids {
+			models = append(models, claude.Model{ID: id, Type: "model", DisplayName: id})
+		}
+		response.Success(c, models)
 		return
 	}
 

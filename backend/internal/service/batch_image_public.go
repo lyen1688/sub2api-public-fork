@@ -1031,6 +1031,7 @@ func (s *BatchImagePublicService) resolvePricingSnapshot(ctx context.Context, ow
 		if group.ImageRateIndependent {
 			groupMultiplier = group.ImageRateMultiplier
 		}
+		groupMultiplier = ResolveEffectiveMediaRateMultiplier(group, groupMultiplier, req.Model)
 		if groupMultiplier < 0 {
 			groupMultiplier = 0
 		}

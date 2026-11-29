@@ -45,7 +45,8 @@ export const hasImageInputCost = (row: ImageInputCostRow | null | undefined): bo
 // --- Image size / billing helpers ---
 
 const knownImageSizeSources = new Set(['output', 'input', 'default', 'legacy'])
-const knownImageBillingSizes = new Set(['1K', '2K', '4K', 'mixed'])
+const orderedImageBillingTiers = ['1K', '1.5K', '2K', '3K', '4K'] as const
+const knownImageBillingSizes = new Set<string>([...orderedImageBillingTiers, 'mixed'])
 
 type ImageUsageRow = Pick<
   UsageLog,
@@ -54,8 +55,17 @@ type ImageUsageRow = Pick<
 
 const trimmed = (value: string | null | undefined): string => value?.trim() ?? ''
 
+const singleBreakdownTier = (breakdown: UsageLog['image_size_breakdown']): string => {
+  if (!breakdown || typeof breakdown !== 'object') return ''
+  const matched = orderedImageBillingTiers.filter((tier) => (breakdown[tier] ?? 0) > 0)
+  if (matched.length === 1) return matched[0]
+  if (matched.length > 1) return 'mixed'
+  return ''
+}
+
 export const formatImageBillingSize = (row: ImageUsageRow | null | undefined, t: Translate): string => {
-  const size = trimmed(row?.image_size)
+  const fromBreakdown = singleBreakdownTier(row?.image_size_breakdown ?? null)
+  const size = fromBreakdown || trimmed(row?.image_size)
   if (!size) {
     return t('usage.imageSizeNotRecorded')
   }
@@ -91,7 +101,7 @@ export const formatImageSizeBreakdown = (row: ImageUsageRow | null | undefined):
   if (!breakdown || Object.keys(breakdown).length === 0) {
     return ''
   }
-  return ['1K', '2K', '4K']
+  return orderedImageBillingTiers
     .filter((tier) => (breakdown[tier] ?? 0) > 0)
     .map((tier) => `${tier} x ${breakdown[tier]}`)
     .join(', ')

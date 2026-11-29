@@ -158,10 +158,19 @@ func DetectModelPlatform(model string) (string, bool) {
 			return PlatformMiniMax, true
 		case "typesafe", "jev":
 			return PlatformTypeSafe, true
+		case "seedream", "volces", "volcengine":
+			if strings.Contains(rest, "seedream") {
+				return PlatformSeedream, true
+			}
+			return "", false
 		}
 		if rest != "" {
 			normalized = strings.TrimPrefix(rest, "models/")
 		}
+	}
+
+	if platform, ok := DetectMediaPlatformByModel(normalized); ok {
+		return platform, true
 	}
 
 	switch {

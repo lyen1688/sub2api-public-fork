@@ -1256,6 +1256,11 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		writeModelsList(c, platform, []string{typesafe.JevLatestModel})
 		return
 	}
+	// 媒体专属平台（如 Seedream / 未来视频、语音）：回退各自 MediaProvider 注册的默认模型目录。
+	if provider, ok := service.LookupMediaProvider(platform); ok {
+		writeModelsList(c, platform, provider.DefaultModels())
+		return
+	}
 
 	writeModelsListResponse(c, claude.DefaultModels)
 }
@@ -1565,6 +1570,9 @@ func defaultModelIDsForPlatform(platform string) []string {
 		}
 		return ids
 	default:
+		if provider, ok := service.LookupMediaProvider(platform); ok {
+			return provider.DefaultModels()
+		}
 		ids := make([]string, 0, len(claude.DefaultModels))
 		for _, model := range claude.DefaultModels {
 			ids = append(ids, model.ID)

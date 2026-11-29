@@ -103,9 +103,13 @@ export interface ImageStorageConfig {
   reuse_backup_s3: boolean
   bucket: string
   prefix: string
+  video_prefix?: string
+  audio_prefix?: string
   public_base_url: string
   presign_expiry_hours: number
   max_download_bytes: number
+  video_max_download_bytes?: number
+  prefer_upstream_url?: boolean
   endpoint: string
   region: string
   access_key_id: string

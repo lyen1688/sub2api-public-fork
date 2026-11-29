@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -16,23 +17,32 @@ import (
 	"go.uber.org/zap"
 )
 
-const systemOneOnlyPlatformMessage = "TypeSafe models are only available through POST /v1/systemone"
+const (
+	systemOneOnlyPlatformMessage = "TypeSafe models are only available through POST /v1/systemone"
+	mediaOnlyPlatformMessage     = "Media platform models are only available through image/media endpoints"
+)
 
-// rejectSystemOneOnlyPlatform stops TypeSafe traffic from entering a non System
-// One protocol chain. TypeSafe accounts only speak the native System One
-// protocol; letting them reach the Anthropic/OpenAI converters would send
-// foreign payloads (and the account key) to the wrong upstream path and feed
-// the resulting auth failures back into account state.
+// rejectSystemOneOnlyPlatform stops TypeSafe and dedicated media-gateway
+// platforms (e.g. Seedream) from entering text-protocol chains (Anthropic
+// Messages / Chat Completions / Responses / CountTokens). Letting them reach
+// text converters would leak credentials to the wrong upstream and poison
+// account status with 401 failures.
 func rejectSystemOneOnlyPlatform(c *gin.Context, apiKey *service.APIKey, writeError func(*gin.Context, int, string, string)) bool {
 	if _, forced := middleware2.GetForcePlatformFromContext(c); forced {
 		return false
 	}
-	if effectiveAPIKeyPlatform(c, apiKey) != service.PlatformTypeSafe {
-		return false
+	platform := effectiveAPIKeyPlatform(c, apiKey)
+	if platform == service.PlatformTypeSafe {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		writeError(c, http.StatusNotFound, "not_found_error", systemOneOnlyPlatformMessage)
+		return true
 	}
-	service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
-	writeError(c, http.StatusNotFound, "not_found_error", systemOneOnlyPlatformMessage)
-	return true
+	if spec, ok := domain.LookupPlatform(platform); ok && spec.Gateway == domain.PlatformGatewayMedia {
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		writeError(c, http.StatusNotFound, "not_found_error", mediaOnlyPlatformMessage)
+		return true
+	}
+	return false
 }
 
 // SystemOne proxies TypeSafe's native, non-streaming System One protocol.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/tidwall/gjson"
 )
 
@@ -33,8 +34,12 @@ func ImageGenerationPermissionMessage() string {
 }
 
 // GroupAllowsImageGeneration preserves ungrouped-key behavior and enforces the flag when a group is present.
+// 纯图片类目平台（如 seedream）本身即为专用图片平台，始终放行生图请求，避免误存 false 导致整个分组不可用。
 func GroupAllowsImageGeneration(group *Group) bool {
-	return group == nil || group.AllowImageGeneration
+	if group == nil || group.AllowImageGeneration {
+		return true
+	}
+	return domain.PlatformCategoryOf(group.Platform) == PlatformCategoryImage
 }
 
 var (

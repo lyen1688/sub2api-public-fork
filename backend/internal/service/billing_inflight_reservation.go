@@ -375,6 +375,12 @@ type InflightEstimateRequest struct {
 	Kind      InflightEstimateKind
 	// Units 按次/按张数量（<=0 视为 1）。
 	Units int
+	// InputImageCount 图片编辑/图生图场景的输入参考图张数（用于两段式计费预留输入图费用）。
+	InputImageCount int
+	// SizeTier 图片请求的规格档位或像素提示（如 "1.5K"/"2K"/"3K"/"2048x2048"）；为空时按全档最高价保守预留。
+	SizeTier string
+	// OriginalModel 客户端原始请求模型（Composite/别名路由时确保独立倍率与零倍率检查不漏别名）。
+	OriginalModel string
 	// SearchCalls 叠加的搜索次数（按分组 search_price_per_1k 计）。
 	SearchCalls int
 	// 视频：分辨率与时长（秒）。
@@ -397,7 +403,27 @@ type inflightEstimateDeps struct {
 	// 即账号映射后的模型），因此这里取所有候选映射模型的最高估算。
 	// 仅在首选/渠道候选均无法定价（或 composite 分组）时才调用；实现只读调度器快照，
 	// 不在请求路径上直接查库，也不按模型名缓存（内存不随请求模型名增长）。
-	accountMappedModels func(ctx context.Context, apiKey *APIKey, model string) []string
+	accountMappedModels      func(ctx context.Context, apiKey *APIKey, model string) []string
+	accountMappedModelsBatch func(ctx context.Context, apiKey *APIKey, models ...string) []string
+}
+
+func (d inflightEstimateDeps) canLookupAccountMappedModels() bool {
+	return d.accountMappedModelsBatch != nil || d.accountMappedModels != nil
+}
+
+func (d inflightEstimateDeps) lookupAccountMappedModels(ctx context.Context, apiKey *APIKey, models ...string) []string {
+	if d.accountMappedModelsBatch != nil {
+		return d.accountMappedModelsBatch(ctx, apiKey, models...)
+	}
+	if d.accountMappedModels != nil {
+		return collectAccountMappedModelCandidates(ctx, d.accountMappedModels, apiKey, models...)
+	}
+	return nil
+}
+
+type inflightPlatformBucketKey struct {
+	platform string
+	forced   bool
 }
 
 // inflightSnapshotLister 调度器快照读取（与账号选择同源：Redis 快照，未命中时由快照服务自身回源并回填）。
@@ -423,6 +449,69 @@ func inflightAccountMappedModelsFromSnapshot(list inflightSnapshotLister, resolv
 			return nil
 		}
 		return accountMappedModelsFrom(accounts, model)
+	}
+}
+
+// inflightAccountMappedModelsBatchFromSnapshot 对同一请求中的多个候选模型按 (platform, forced) 桶合并快照读取，
+// 确保单次请求在同一平台下最多触发一次调度器快照获取与过滤。
+func inflightAccountMappedModelsBatchFromSnapshot(
+	list inflightSnapshotLister,
+	resolvePlatform func(ctx context.Context, apiKey *APIKey, model string) (string, bool, bool),
+) func(ctx context.Context, apiKey *APIKey, models ...string) []string {
+	if list == nil || resolvePlatform == nil {
+		return nil
+	}
+	return func(ctx context.Context, apiKey *APIKey, models ...string) []string {
+		if apiKey == nil || len(models) == 0 {
+			return nil
+		}
+		var (
+			seenQueries map[string]struct{}
+			buckets     map[inflightPlatformBucketKey][]Account
+			seenMapped  map[string]struct{}
+			out         []string
+		)
+		for _, rawModel := range models {
+			model := strings.TrimSpace(rawModel)
+			if model == "" {
+				continue
+			}
+			if seenQueries == nil {
+				seenQueries = make(map[string]struct{}, len(models))
+			}
+			if _, dup := seenQueries[model]; dup {
+				continue
+			}
+			seenQueries[model] = struct{}{}
+
+			platform, forced, ok := resolvePlatform(ctx, apiKey, model)
+			if !ok || platform == "" {
+				continue
+			}
+			key := inflightPlatformBucketKey{platform: platform, forced: forced}
+			accounts, cached := buckets[key]
+			if !cached {
+				fetched, err := list(ctx, apiKey.GroupID, platform, forced)
+				if err == nil {
+					accounts = fetched
+				}
+				if buckets == nil {
+					buckets = make(map[inflightPlatformBucketKey][]Account, 2)
+				}
+				buckets[key] = accounts
+			}
+			for _, mm := range accountMappedModelsFrom(accounts, model) {
+				if seenMapped == nil {
+					seenMapped = make(map[string]struct{})
+				}
+				if _, dup := seenMapped[mm]; dup {
+					continue
+				}
+				seenMapped[mm] = struct{}{}
+				out = append(out, mm)
+			}
+		}
+		return out
 	}
 }
 
@@ -462,6 +551,19 @@ func logInflightUnpriced(model string, groupID *int64) {
 	logger.LegacyPrintf("service.billing_cache", "Warning: inflight reservation cannot price model=%q group=%d; request admitted without reservation (fail-open, throttled log)", model, gid)
 }
 
+func (d inflightEstimateDeps) hasExplicitPricing(ctx context.Context, apiKey *APIKey, model string) bool {
+	if d.resolver == nil || apiKey == nil {
+		return false
+	}
+	in := PricingInput{Model: model, GroupID: apiKey.GroupID, Group: apiKey.Group}
+	if apiKey.GroupID == nil && apiKey.Group != nil && apiKey.Group.ID > 0 {
+		gid := apiKey.Group.ID
+		in.GroupID = &gid
+	}
+	resolved := d.resolver.Resolve(ctx, in)
+	return resolved != nil && (resolved.Source == PricingSourceGroup || resolved.Source == PricingSourceChannel)
+}
+
 // inflightBillingModelCandidates 与计费路径一致地挑选计费模型：
 // 返回 primary（计费侧首选的计费模型）与 fallbacks（计费侧 billableModelWithFallback
 // 在首选模型查无价时回退到的实际转发模型：渠道映射模型 → 账号级映射模型）。
@@ -471,18 +573,44 @@ func logInflightUnpriced(model string, groupID *int64) {
 func inflightBillingModelCandidates(ctx context.Context, deps inflightEstimateDeps, apiKey *APIKey, model string) (primary, fallbacks []string, upstreamInput string) {
 	upstreamInput = model
 	primary = []string{model}
-	if apiKey == nil || apiKey.GroupID == nil {
-		return primary, nil, upstreamInput
-	}
-	if deps.resolveMapping != nil {
+	var billingSource string
+	if apiKey != nil && apiKey.GroupID != nil && deps.resolveMapping != nil {
 		m := deps.resolveMapping(ctx, *apiKey.GroupID, model)
-		if mapped := m.MappedModel; mapped != "" && mapped != model {
+		if !m.Mapped {
+			if canonical := ResolveSeedreamModelAlias(model); canonical != model {
+				if canonMap := deps.resolveMapping(ctx, *apiKey.GroupID, canonical); canonMap.Mapped {
+					m = canonMap
+				}
+			}
+		}
+		billingSource = m.BillingModelSource
+		if mapped := m.MappedModel; m.Mapped && mapped != "" && mapped != model {
 			upstreamInput = mapped
 			if m.BillingModelSource == BillingModelSourceRequested {
 				fallbacks = append(fallbacks, mapped)
 			} else {
 				primary = []string{mapped, model}
 			}
+		}
+	}
+	// Seedream 短别名回退：当短别名自身未配置分组/渠道显式价卡时，最终结算会顺延采用完整型号价卡；
+	// 必须在 primary 阶段解析完整型号，防止图片内置默认兜底价（>0）提前短路 fallbacks。
+	if canonical := ResolveSeedreamModelAlias(upstreamInput); canonical != upstreamInput {
+		if !deps.hasExplicitPricing(ctx, apiKey, upstreamInput) {
+			replaced := false
+			for i, p := range primary {
+				if p == upstreamInput {
+					primary[i] = canonical
+					replaced = true
+				}
+			}
+			if !replaced {
+				primary = append(primary, canonical)
+			}
+		} else if billingSource == BillingModelSourceUpstream {
+			primary = append(primary, canonical)
+		} else {
+			fallbacks = append(fallbacks, canonical)
 		}
 	}
 	return primary, fallbacks, upstreamInput
@@ -538,8 +666,40 @@ func maxPerRequestPrice(resolved *ResolvedPricing) float64 {
 
 func validCost(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
 
+// inflightCandidateRateOverride 仅匹配候选计费模型自身及其等价 Seedream 标准型号（若未发生跨模型改名则兼容原始别名），
+// 防止跨模型映射时低倍率别名污染目标高价模型的预留估算。
+func inflightCandidateRateOverride(group *Group, model, reqModel, origModel string) (float64, bool) {
+	if group == nil || len(group.ModelRateMultipliers) == 0 {
+		return 0, false
+	}
+	candidates := make([]string, 0, 4)
+	candidates = append(candidates, model)
+	if canonical := ResolveSeedreamModelAlias(model); canonical != "" && !strings.EqualFold(canonical, model) {
+		candidates = append(candidates, canonical)
+	}
+	if strings.EqualFold(strings.TrimSpace(reqModel), strings.TrimSpace(model)) || isSameCanonicalSeedreamAlias(reqModel, model) {
+		candidates = append(candidates, reqModel)
+	}
+	if strings.EqualFold(strings.TrimSpace(origModel), strings.TrimSpace(model)) || isSameCanonicalSeedreamAlias(origModel, model) {
+		candidates = append(candidates, origModel)
+	}
+	return group.LookupModelRateMultiplier(candidates...)
+}
+
 // estimateOne 估算单个候选计费模型（未乘倍率的 token 部分与按次部分分开返回，便于套用不同倍率）。
 func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, model string, req InflightEstimateRequest, textRate, imageRate float64) float64 {
+	// 同步分组模型级独立倍率：确保高倍率模型的在途余额预留与实际结算一致，防止并发穿透余额。
+	if apiKey != nil && apiKey.Group != nil {
+		if modelOverride, ok := inflightCandidateRateOverride(apiKey.Group, model, req.Model, req.OriginalModel); ok {
+			textRate = modelOverride
+			imageRate = modelOverride
+		}
+	}
+	return d.estimateOneFixedRates(ctx, apiKey, model, req, textRate, imageRate)
+}
+
+// estimateOneFixedRates 使用调用方显式给定的 textRate/imageRate 估算模型成本，不再被别名自身的低倍率覆盖。
+func (d inflightEstimateDeps) estimateOneFixedRates(ctx context.Context, apiKey *APIKey, model string, req InflightEstimateRequest, textRate, imageRate float64) float64 {
 	cfg := inflightReservationCfg(d.cfg)
 	units := req.Units
 	if units <= 0 {
@@ -556,7 +716,7 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 	}
 
 	inputTokens, outputTokens := tokenCounts(cfg, req.BodyBytes, req.MaxTokens)
-	tokenCost := func() float64 {
+	tokenCost := func(imageOutput bool) float64 {
 		var pricing *ModelPricing
 		if resolved != nil && (resolved.Mode == BillingModeToken || resolved.Mode == "") && d.resolver != nil {
 			pricing = d.resolver.GetIntervalPricing(resolved, inputTokens)
@@ -567,26 +727,103 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 		if pricing == nil {
 			return 0
 		}
-		return (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*pricing.OutputPricePerToken) * textRate
+		outPrice := pricing.OutputPricePerToken
+		if imageOutput && pricing.ImageOutputPricePerToken > outPrice {
+			outPrice = pricing.ImageOutputPricePerToken
+		}
+		return (float64(inputTokens)*pricing.InputPricePerToken + float64(outputTokens)*outPrice) * textRate
 	}
 
 	var cost float64
 	perRequestMode := resolved != nil && (resolved.Mode == BillingModePerRequest || resolved.Mode == BillingModeImage || resolved.Mode == BillingModeVideo)
 	switch req.Kind {
 	case InflightEstimateImage:
-		if perRequestMode {
-			cost = maxPerRequestPrice(resolved) * float64(units) * imageRate
+		// 最终图片入账在未开启分组按张计费时优先使用分组/渠道 Token 价卡，其倍率也采用文本倍率。
+		if !imageCountBillingEnabled(apiKey) && resolved != nil && (resolved.Source == PricingSourceGroup || resolved.Source == PricingSourceChannel) && resolved.Mode == BillingModeToken {
+			cost = tokenCost(true)
+			break
 		}
-		if d.billing != nil {
-			cfgImg := imagePriceConfigFromAPIKey(apiKey)
-			for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
-				if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate); b != nil && b.ActualCost > cost {
+		calcPerRequestImageCost := func() float64 {
+			perImg := maxPerRequestPrice(resolved)
+			if strings.TrimSpace(req.SizeTier) != "" {
+				usePixelTiers := hasImagePixelIntervals(resolved.RequestTiers)
+				isSeedream := (resolved.channelPricing != nil && resolved.channelPricing.Platform == PlatformSeedream) ||
+					(apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformSeedream)
+				perImg = resolveSingleImageOutputPrice(resolved, d.resolver, req.SizeTier, resolved.DefaultPerRequestPrice, usePixelTiers, isSeedream)
+			}
+			unitTotal := perImg*float64(units) + calculateImageInputCost(resolved, req.InputImageCount)
+			return unitTotal * imageRate
+		}
+		isSeedreamGroup := (resolved != nil && resolved.channelPricing != nil && resolved.channelPricing.Platform == PlatformSeedream) ||
+			(apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformSeedream)
+		cfgImg := imagePriceConfigFromAPIKey(apiKey)
+		// 严格遵循 calculateOpenAIImageCost 结算优先级：
+		// 分组模型价卡 > 显式配置的分组三档图片价 > 渠道模型价卡 > 系统默认图片兜底价。
+		if resolved != nil && resolved.Source == PricingSourceGroup && perRequestMode {
+			cost = calcPerRequestImageCost()
+		} else if trimmedSize := strings.TrimSpace(req.SizeTier); trimmedSize != "" {
+			normalizedSize := normalizeImageCostSizeTier(trimmedSize)
+			if isSeedreamGroup && !isKnownExtendedImageTier(trimmedSize) {
+				if px := int64(ParseImageSizePixels(trimmedSize)); px > 0 {
+					switch {
+					case px <= SeedreamPixels1_5KMax:
+						normalizedSize = ImageBillingSize1K
+					case px <= SeedreamPixels2KMax:
+						normalizedSize = ImageBillingSize2K
+					default:
+						normalizedSize = ImageBillingSize4K
+					}
+				}
+			}
+			legacyTier := legacyThreeTierImageSize(normalizedSize)
+			if d.billing != nil && apiKeyHasConfiguredImagePrice(apiKey, legacyTier) {
+				if b := d.billing.CalculateImageCost(model, legacyTier, units, cfgImg, imageRate); b != nil {
+					cost = b.ActualCost
+				}
+			} else if perRequestMode {
+				cost = calcPerRequestImageCost()
+			} else if seedreamFallback := defaultSeedreamImageResolvedPricing(apiKey, model, req.Model, req.OriginalModel); seedreamFallback != nil {
+				perImg := resolveSingleImageOutputPrice(seedreamFallback, &ModelPricingResolver{}, trimmedSize, seedreamFallback.DefaultPerRequestPrice, true, true)
+				cost = (perImg*float64(units) + calculateImageInputCost(seedreamFallback, req.InputImageCount)) * imageRate
+			} else if d.billing != nil {
+				if b := d.billing.CalculateImageCost(model, legacyTier, units, cfgImg, imageRate); b != nil {
 					cost = b.ActualCost
 				}
 			}
+		} else {
+			seedreamFallback := defaultSeedreamImageResolvedPricing(apiKey, model, req.Model, req.OriginalModel)
+			hasUnconfiguredGroupTier := false
+			for _, tier := range []string{ImageBillingSize1K, ImageBillingSize2K, ImageBillingSize4K} {
+				if apiKeyHasConfiguredImagePrice(apiKey, tier) {
+					if d.billing != nil {
+						if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate); b != nil && b.ActualCost > cost {
+							cost = b.ActualCost
+						}
+					}
+				} else {
+					hasUnconfiguredGroupTier = true
+					if !perRequestMode && seedreamFallback == nil && d.billing != nil {
+						if b := d.billing.CalculateImageCost(model, tier, units, cfgImg, imageRate); b != nil && b.ActualCost > cost {
+							cost = b.ActualCost
+						}
+					}
+				}
+			}
+			if hasUnconfiguredGroupTier {
+				if perRequestMode {
+					if chCost := calcPerRequestImageCost(); chCost > cost {
+						cost = chCost
+					}
+				} else if seedreamFallback != nil {
+					fbCost := (maxPerRequestPrice(seedreamFallback)*float64(units) + calculateImageInputCost(seedreamFallback, req.InputImageCount)) * imageRate
+					if fbCost > cost {
+						cost = fbCost
+					}
+				}
+			}
 		}
-		if cost <= 0 {
-			cost = tokenCost()
+		if cost <= 0 && !perRequestMode {
+			cost = tokenCost(true)
 		}
 	case InflightEstimateVideo:
 		if perRequestMode {
@@ -618,7 +855,7 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 			}
 			cost = maxPerRequestPrice(resolved) * float64(units) * rate
 		} else if req.Kind != InflightEstimatePerRequest {
-			cost = tokenCost()
+			cost = tokenCost(false)
 		}
 	}
 	if req.SearchCalls > 0 {
@@ -639,6 +876,11 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 	if apiKey == nil || apiKey.User == nil {
 		return 0, false
 	}
+	if strings.TrimSpace(req.OriginalModel) == "" {
+		if publicModel, ok := RequestedPublicModelFromContext(ctx); ok {
+			req.OriginalModel = publicModel
+		}
+	}
 	if req.Model == "" || (req.Kind == InflightEstimateAudio && req.AudioUnits <= 0) {
 		// 非计量请求（媒体状态查询、custom-voices 等）：无需预留，也不算「无法定价」。
 		return 0, true
@@ -649,6 +891,9 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 		return 0, true
 	}
 	primary, fallbacks, upstreamInput := inflightBillingModelCandidates(ctx, d, apiKey, req.Model)
+	if orig := strings.TrimSpace(req.OriginalModel); orig != "" && !strings.EqualFold(orig, req.Model) {
+		fallbacks = append(fallbacks, orig)
+	}
 	bestOf := func(models []string) float64 {
 		best := 0.0
 		for _, m := range models {
@@ -662,19 +907,79 @@ func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req 
 	// composite 分组：计费侧除非别名有显式渠道价，否则按实际转发的具体模型计费；
 	// 别名本身可能命中家族模糊价（低估），因此与候选具体模型一起取最高。
 	composite := apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
-	if best <= 0 || composite {
-		// 与 billableModelWithFallback 同口径：首选模型无价时回退到实际转发模型。
+	// 若分组配置了模型独立倍率，账号映射后的最终模型可能命中更高的独立倍率；
+	// 此时也将回退与账号映射候选纳入保守估算，未配置独立倍率的分组零额外开销。
+	hasModelRateOverrides := apiKey.Group != nil && len(apiKey.Group.ModelRateMultipliers) > 0
+	var mapped []string
+	if best <= 0 || composite || hasModelRateOverrides {
+		// 与 billableModelWithFallback 同口径：首选模型无价时回退到实际转发模型；
+		// 存在模型独立倍率时也必须完整计算回退与账号级映射候选的费用上界（单价×倍率），不得仅凭倍率高低跳过高单价目标模型。
 		if c := bestOf(fallbacks); c > best {
 			best = c
 		}
-		// 账号级映射候选（读调度器快照）仅在仍无法定价或 composite 时才查，已定价模型不触发。
-		if (best <= 0 || composite) && d.accountMappedModels != nil {
-			if c := bestOf(d.accountMappedModels(ctx, apiKey, upstreamInput)); c > best {
+		if hasModelRateOverrides {
+			for _, alias := range []string{strings.TrimSpace(req.Model), strings.TrimSpace(req.OriginalModel)} {
+				if alias == "" {
+					continue
+				}
+				if aliasOverride, ok := apiKey.Group.LookupModelRateMultiplier(alias); ok && aliasOverride >= 0 {
+					for _, m := range primary {
+						if c := d.estimateOneFixedRates(ctx, apiKey, m, req, aliasOverride, aliasOverride); c > best {
+							best = c
+						}
+					}
+					for _, m := range fallbacks {
+						if c := d.estimateOneFixedRates(ctx, apiKey, m, req, aliasOverride, aliasOverride); c > best {
+							best = c
+						}
+					}
+				}
+			}
+		}
+		// 账号级映射候选（通过 lookupAccountMappedModels 按同平台桶合并为单次快照读取）：
+		// 未配置模型独立倍率的常规分组在 best > 0 时仍保持零快照读取开销。
+		if (best <= 0 || composite || hasModelRateOverrides) && d.canLookupAccountMappedModels() {
+			mapped = d.lookupAccountMappedModels(
+				ctx, apiKey,
+				upstreamInput, ResolveSeedreamModelAlias(upstreamInput),
+			)
+			if c := bestOf(mapped); c > best {
 				best = c
+			}
+			// 若账号映射目标配置了更高独立倍率（即使请求/渠道模型也有独立倍率，但在 upstream 或无渠道改名时
+			// 结算会命中账号映射目标的更高倍率），按映射目标最高倍率对 primary 保守复算并取 max。
+			if hasModelRateOverrides && len(mapped) > 0 {
+				maxMappedOverride := -1.0
+				for _, mm := range mapped {
+					if ov, ok := apiKey.Group.LookupModelRateMultiplier(mm); ok && ov > maxMappedOverride {
+						maxMappedOverride = ov
+					}
+				}
+				if maxMappedOverride >= 0 {
+					for _, m := range primary {
+						if c := d.estimateOneFixedRates(ctx, apiKey, m, req, maxMappedOverride, maxMappedOverride); c > best {
+							best = c
+						}
+					}
+					for _, m := range fallbacks {
+						if c := d.estimateOneFixedRates(ctx, apiKey, m, req, maxMappedOverride, maxMappedOverride); c > best {
+							best = c
+						}
+					}
+				}
 			}
 		}
 	}
 	if best <= 0 {
+		effectiveZero := textRate <= 0 && imageRate <= 0
+		if !effectiveZero && apiKey.Group != nil && len(primary) > 0 {
+			if ov, ok := inflightCandidateRateOverride(apiKey.Group, primary[0], req.Model, req.OriginalModel); ok && ov <= 0 {
+				effectiveZero = true
+			}
+		}
+		if effectiveZero {
+			return 0, true
+		}
 		logInflightUnpriced(req.Model, apiKey.GroupID)
 		return 0, false
 	}
@@ -719,16 +1024,16 @@ func (s *GatewayService) inflightEstimateDeps() inflightEstimateDeps {
 	d.userGroupRate = s.getUserGroupRateMultiplier
 	if s.schedulerSnapshot != nil {
 		snap := s.schedulerSnapshot
-		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(
-			func(ctx context.Context, groupID *int64, platform string, forced bool) ([]Account, error) {
-				accounts, _, err := snap.ListSchedulableAccounts(ctx, groupID, platform, forced)
-				return accounts, err
-			},
-			func(ctx context.Context, apiKey *APIKey, model string) (string, bool, bool) {
-				platform, forced, err := s.resolvePlatform(ctx, apiKey.GroupID, apiKey.Group, model)
-				return platform, forced, err == nil
-			},
-		)
+		listFn := func(ctx context.Context, groupID *int64, platform string, forced bool) ([]Account, error) {
+			accounts, _, err := snap.ListSchedulableAccounts(ctx, groupID, platform, forced)
+			return accounts, err
+		}
+		resolveFn := func(ctx context.Context, apiKey *APIKey, model string) (string, bool, bool) {
+			platform, forced, err := s.resolvePlatform(ctx, apiKey.GroupID, apiKey.Group, model)
+			return platform, forced, err == nil
+		}
+		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(listFn, resolveFn)
+		d.accountMappedModelsBatch = inflightAccountMappedModelsBatchFromSnapshot(listFn, resolveFn)
 	}
 	return d
 }
@@ -750,19 +1055,33 @@ func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 	d.userGroupRate = s.ResolveUserGroupRateMultiplier
 	if s.schedulerSnapshot != nil {
 		snap := s.schedulerSnapshot
-		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(
-			func(ctx context.Context, groupID *int64, platform string, forced bool) ([]Account, error) {
-				accounts, _, err := snap.ListSchedulableAccounts(ctx, groupID, platform, forced)
-				return accounts, err
-			},
-			func(ctx context.Context, apiKey *APIKey, model string) (string, bool, bool) {
-				platform := PlatformOpenAI
-				if apiKey.Group != nil && apiKey.Group.Platform != "" && apiKey.Group.Platform != PlatformComposite {
-					platform = apiKey.Group.Platform
+		listFn := func(ctx context.Context, groupID *int64, platform string, forced bool) ([]Account, error) {
+			accounts, _, err := snap.ListSchedulableAccounts(ctx, groupID, platform, forced)
+			return accounts, err
+		}
+		resolveFn := func(ctx context.Context, apiKey *APIKey, model string) (string, bool, bool) {
+			platform := PlatformOpenAI
+			if apiKey.Group != nil && apiKey.Group.Platform != "" && apiKey.Group.Platform != PlatformComposite {
+				platform = apiKey.Group.Platform
+				if _, isMedia := LookupMediaProvider(platform); isMedia {
+					return platform, false, true
 				}
-				return NormalizeOpenAICompatiblePlatform(platform), false, true
-			},
-		)
+			}
+			if apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite {
+				if resolvedTarget, ok := ResolvedTargetPlatformFromContext(ctx); ok && resolvedTarget != "" {
+					if _, isMedia := LookupMediaProvider(resolvedTarget); isMedia {
+						return resolvedTarget, false, true
+					}
+					return NormalizeOpenAICompatiblePlatform(resolvedTarget), false, true
+				}
+				if detected, ok := DetectMediaPlatformByModel(model); ok {
+					return detected, false, true
+				}
+			}
+			return NormalizeOpenAICompatiblePlatform(platform), false, true
+		}
+		d.accountMappedModels = inflightAccountMappedModelsFromSnapshot(listFn, resolveFn)
+		d.accountMappedModelsBatch = inflightAccountMappedModelsBatchFromSnapshot(listFn, resolveFn)
 	}
 	return d
 }

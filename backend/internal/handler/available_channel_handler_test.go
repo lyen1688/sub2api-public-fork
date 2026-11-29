@@ -271,3 +271,26 @@ func TestBuildPlatformSections_CompositeWithoutModelsKeepsEmptyCompositeSection(
 	require.Len(t, sections[0].Groups, 1)
 	require.Empty(t, sections[0].SupportedModels)
 }
+
+func TestUserAvailableGroupPreservesZeroImageRateMultiplier(t *testing.T) {
+	visible := filterUserVisibleGroups([]service.AvailableGroupRef{
+		{
+			ID:                   11,
+			Name:                 "free-seedream",
+			Platform:             service.PlatformSeedream,
+			RateMultiplier:       1.0,
+			ImageRateIndependent: true,
+			ImageRateMultiplier:  0,
+		},
+	}, map[int64]struct{}{11: {}})
+	require.Len(t, visible, 1)
+
+	raw, err := json.Marshal(visible[0])
+	require.NoError(t, err)
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+
+	val, exists := decoded["image_rate_multiplier"]
+	require.True(t, exists, "image_rate_multiplier=0 不得因 omitempty 被省略")
+	require.InDelta(t, 0.0, val.(float64), 1e-12)
+}

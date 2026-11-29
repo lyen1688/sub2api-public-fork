@@ -46,3 +46,28 @@ func TestS3BackupStore_UploadFile(t *testing.T) {
 	require.Equal(t, int64(len(content)), receivedLength)
 	require.Equal(t, content, received)
 }
+
+func TestS3ClientRequestTimeoutIsolation(t *testing.T) {
+	backupClient, err := newS3Client(context.Background(), s3ClientParams{
+		Endpoint:        "https://s3.example.com",
+		Region:          "auto",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+	})
+	require.NoError(t, err)
+	hcBackup, ok := backupClient.Options().HTTPClient.(*http.Client)
+	require.True(t, ok)
+	require.Zero(t, hcBackup.Timeout, "备份 S3 客户端不得设置 90s 总超时，避免中断长耗时备份上传或恢复下载")
+
+	mediaClient, err := newS3Client(context.Background(), s3ClientParams{
+		Endpoint:        "https://s3.example.com",
+		Region:          "auto",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		RequestTimeout:  90_000_000_000,
+	})
+	require.NoError(t, err)
+	hcMedia, ok := mediaClient.Options().HTTPClient.(*http.Client)
+	require.True(t, ok)
+	require.EqualValues(t, 90_000_000_000, hcMedia.Timeout, "媒体对象存储客户端应保留有界超时")
+}

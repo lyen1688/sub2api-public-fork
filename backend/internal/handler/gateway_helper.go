@@ -201,6 +201,19 @@ func wrapReleaseOnDone(ctx context.Context, releaseFunc func()) func() {
 	}
 }
 
+// wrapReleaseOnce 仅保证释放函数最多执行一次，不绑定客户端 context 取消。
+// 用于脱钩上游生图/媒体请求：客户端提前断连后上游仍在继续生成与计费，
+// 并发槽位必须由 handler defer 在上游真正完成后再释放，防止断连绕过并发限流。
+func wrapReleaseOnce(releaseFunc func()) func() {
+	if releaseFunc == nil {
+		return nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(releaseFunc)
+	}
+}
+
 // IncrementWaitCount increments the wait count for a user
 func (h *ConcurrencyHelper) IncrementWaitCount(ctx context.Context, userID int64, maxWait int) (bool, error) {
 	return h.concurrencyService.IncrementWaitCount(ctx, userID, maxWait)

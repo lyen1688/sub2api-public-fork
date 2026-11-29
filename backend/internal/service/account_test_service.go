@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -65,11 +66,16 @@ type TestEvent struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// AccountTestOptions carries optional media for admin connectivity tests.
+// AccountTestOptions carries optional media & generation options for admin connectivity tests.
 // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
 type AccountTestOptions struct {
-	ImageDataURL string
-	AudioDataURL string
+	ImageDataURL   string
+	AudioDataURL   string
+	ImageSize      string
+	OutputFormat   string
+	ResponseFormat string
+	Watermark      *bool
+	Stream         bool
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -387,6 +393,18 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return nil
 	}
 
+	if account.Platform == PlatformSeedream {
+		return s.testSeedreamAccountConnection(c, account, modelID, prompt, testOpts)
+	}
+
+	// 其他尚未提供专用测试实现的独立媒体网关平台，明确拒绝，
+	// 避免兜底落入 Claude 分支将凭据发往错误上游或触发无效探测。
+	if domain.IsMediaPlatform(account.Platform) {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Account connection testing is not supported for media platform %q", account.Platform))
+	}
+	if _, isMedia := LookupMediaProvider(account.Platform); isMedia {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Account connection testing is not supported for media platform %q", account.Platform))
+	}
 	// Route to platform-specific test method
 	// 按入站协议分流的多协议供应商（国产厂商等）：按账号协议选测试路径。
 	if account.RoutesProtocolByInbound() {

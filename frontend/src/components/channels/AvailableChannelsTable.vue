@@ -99,8 +99,9 @@
                     :name="g.name"
                     :platform="g.platform as GroupPlatform"
                     :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
-                    :rate-multiplier="g.rate_multiplier"
-                    :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                    :rate-multiplier="effectiveGroupDisplayBaseRate(g)"
+                    :model-rate-multipliers="g.model_rate_multipliers"
+                    :user-rate-multiplier="effectiveGroupDisplayUserRate(g)"
                     always-show-rate
                   />
                   <span
@@ -133,8 +134,9 @@
                     :name="g.name"
                     :platform="g.platform as GroupPlatform"
                     :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
-                    :rate-multiplier="g.rate_multiplier"
-                    :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                    :rate-multiplier="effectiveGroupDisplayBaseRate(g)"
+                    :model-rate-multipliers="g.model_rate_multipliers"
+                    :user-rate-multiplier="effectiveGroupDisplayUserRate(g)"
                     always-show-rate
                   />
                   <span
@@ -238,8 +240,9 @@
                         :name="g.name"
                         :platform="g.platform as GroupPlatform"
                         :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
-                        :rate-multiplier="g.rate_multiplier"
-                        :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                        :rate-multiplier="effectiveGroupDisplayBaseRate(g)"
+                        :model-rate-multipliers="g.model_rate_multipliers"
+                        :user-rate-multiplier="effectiveGroupDisplayUserRate(g)"
                         always-show-rate
                       />
                       <span
@@ -273,8 +276,9 @@
                         :name="g.name"
                         :platform="g.platform as GroupPlatform"
                         :subscription-type="(g.subscription_type || 'standard') as SubscriptionType"
-                        :rate-multiplier="g.rate_multiplier"
-                        :user-rate-multiplier="userGroupRates[g.id] ?? null"
+                        :rate-multiplier="effectiveGroupDisplayBaseRate(g)"
+                        :model-rate-multipliers="g.model_rate_multipliers"
+                        :user-rate-multiplier="effectiveGroupDisplayUserRate(g)"
                         always-show-rate
                       />
                       <span
@@ -328,6 +332,7 @@ import SupportedModelChip from './SupportedModelChip.vue'
 import type { UserAvailableChannel, UserAvailableGroup, UserChannelPlatformSection } from '@/api/channels'
 import type { GroupPlatform, SubscriptionType } from '@/types'
 import { platformBadgeClass } from '@/utils/platformColors'
+import { resolveGroupDisplayRates } from '@/utils/customGroupRateDisplay'
 import { useAppStore } from '@/stores/app'
 import { hasPeakRate as groupHasPeakRate, formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
 
@@ -361,6 +366,14 @@ function exclusiveGroups(section: UserChannelPlatformSection): UserAvailableGrou
 
 function publicGroups(section: UserChannelPlatformSection): UserAvailableGroup[] {
   return section.groups.filter((g) => !g.is_exclusive)
+}
+
+function effectiveGroupDisplayBaseRate(group: UserAvailableGroup): number {
+  return resolveGroupDisplayRates(group, props.userGroupRates[group.id] ?? null).baseRate
+}
+
+function effectiveGroupDisplayUserRate(group: UserAvailableGroup): number | null {
+  return resolveGroupDisplayRates(group, props.userGroupRates[group.id] ?? null).effectiveUserRate
 }
 
 const appStore = useAppStore()

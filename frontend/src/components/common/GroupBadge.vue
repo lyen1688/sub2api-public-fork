@@ -10,8 +10,8 @@
     <!-- Group name -->
     <span :class="truncate ? 'truncate' : 'min-w-0 whitespace-normal [overflow-wrap:anywhere]'">{{ name }}</span>
     <!-- Right side label -->
-    <span v-if="showLabel" :class="labelClass">
-      <template v-if="hasCustomRate">
+    <span v-if="showLabel" :class="labelClass" :title="rateTooltip || undefined">
+      <template v-if="hasCustomRate && !hasModelRateRange">
         <!-- 原倍率删除线 + 专属倍率高亮 -->
         <span class="line-through opacity-50 mr-0.5">{{ rateMultiplier }}x</span>
         <span class="font-bold">{{ userRateMultiplier }}x</span>
@@ -32,6 +32,11 @@ import { useI18n } from 'vue-i18n'
 import type { SubscriptionType, GroupPlatform } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
+import {
+  buildGroupRateTooltip,
+  computeGroupRateRange,
+  formatGroupRateLabel
+} from '@/utils/customGroupRateDisplay'
 import PlatformIcon from './PlatformIcon.vue'
 
 interface Props {
@@ -39,6 +44,7 @@ interface Props {
   platform?: GroupPlatform
   subscriptionType?: SubscriptionType
   rateMultiplier?: number
+  modelRateMultipliers?: Record<string, number> | null
   userRateMultiplier?: number | null // 用户专属倍率
   peakRateEnabled?: boolean
   peakStart?: string
@@ -111,9 +117,27 @@ const showLabel = computed(() => {
   return props.rateMultiplier !== undefined || hasCustomRate.value
 })
 
+// 用户有专属倍率时，未覆盖模型的回退基准为用户专属倍率，否则为分组默认倍率。
+const effectiveBaseRate = computed(() => {
+  if (hasCustomRate.value && props.userRateMultiplier !== null && props.userRateMultiplier !== undefined) {
+    return props.userRateMultiplier
+  }
+  return props.rateMultiplier
+})
+
+const hasModelRateRange = computed(() => {
+  return computeGroupRateRange(effectiveBaseRate.value, props.modelRateMultipliers).hasRange
+})
+
+const rateTooltip = computed(() => {
+  return buildGroupRateTooltip(effectiveBaseRate.value, props.modelRateMultipliers, t('mediaAdmin.defaultRateLabel'))
+})
+
 // Label text
 const labelText = computed(() => {
-  const rateLabel = props.rateMultiplier !== undefined ? `${props.rateMultiplier}x` : ''
+  const rateLabel = effectiveBaseRate.value !== undefined
+    ? formatGroupRateLabel(effectiveBaseRate.value, props.modelRateMultipliers)
+    : ''
   if (isSubscription.value && !props.alwaysShowRate) {
     // 如果有剩余天数，显示天数
     if (props.daysRemaining !== null && props.daysRemaining !== undefined) {
@@ -177,6 +201,9 @@ const labelClass = computed(() => {
   if (props.platform === 'minimax') {
     return `${base} bg-rose-200/60 text-rose-800 dark:bg-rose-800/40 dark:text-rose-300`
   }
+  if (props.platform === 'seedream') {
+    return `${base} bg-fuchsia-200/60 text-fuchsia-800 dark:bg-fuchsia-800/40 dark:text-fuchsia-300`
+  }
   if (props.platform === 'composite') {
     return `${base} bg-cyan-200/70 text-cyan-900 dark:bg-cyan-900/50 dark:text-cyan-300`
   }
@@ -234,6 +261,11 @@ const badgeClass = computed(() => {
     return isSubscription.value
       ? 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400'
       : 'bg-rose-50 text-rose-700 dark:bg-rose-900/20 dark:text-rose-400'
+  }
+  if (props.platform === 'seedream') {
+    return isSubscription.value
+      ? 'bg-fuchsia-100 text-fuchsia-700 dark:bg-fuchsia-900/30 dark:text-fuchsia-400'
+      : 'bg-fuchsia-50 text-fuchsia-700 dark:bg-fuchsia-900/20 dark:text-fuchsia-400'
   }
   if (props.platform === 'composite') {
     return isSubscription.value

@@ -303,6 +303,9 @@ func defaultModelsListCandidateIDs(platform string) []string {
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
 	default:
+		if provider, ok := LookupMediaProvider(platform); ok {
+			return provider.DefaultModels()
+		}
 		ids := make([]string, 0, len(claude.DefaultModels))
 		for _, model := range claude.DefaultModels {
 			ids = append(ids, model.ID)
@@ -316,6 +319,9 @@ func defaultModelsListCandidateIDs(platform string) []string {
 // request does not turn it off. Composite defaults disabled because the same switch also
 // gates OpenAI image generation there.
 func DefaultAllowImageGenerationForPlatform(platform string) bool {
+	if domain.PlatformCategoryOf(platform) == PlatformCategoryImage {
+		return true
+	}
 	switch platform {
 	case PlatformGrok, PlatformGemini, PlatformAntigravity:
 		return true
@@ -576,12 +582,17 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, err
 	}
 
+	if err := ValidateGroupModelRateMultipliers(input.ModelRateMultipliers); err != nil {
+		return nil, infraerrors.BadRequest("INVALID_MODEL_RATE_MULTIPLIERS", err.Error())
+	}
+
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
 		I18n:                            i18n,
 		Platform:                        platform,
 		RateMultiplier:                  input.RateMultiplier,
+		ModelRateMultipliers:            NormalizeGroupModelRateMultipliers(input.ModelRateMultipliers),
 		IsExclusive:                     input.IsExclusive,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
@@ -943,6 +954,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.VideoPrice1080P != nil {
 		group.VideoPrice1080P = normalizePrice(input.VideoPrice1080P)
+	}
+	// nil = leave unchanged; empty map = clear per-model rate multipliers.
+	if input.ModelRateMultipliers != nil {
+		if err := ValidateGroupModelRateMultipliers(input.ModelRateMultipliers); err != nil {
+			return nil, infraerrors.BadRequest("INVALID_MODEL_RATE_MULTIPLIERS", err.Error())
+		}
+		group.ModelRateMultipliers = NormalizeGroupModelRateMultipliers(input.ModelRateMultipliers)
 	}
 	// nil = leave unchanged; empty map = clear per-model prices.
 	if input.VideoModelPrices != nil {

@@ -220,4 +220,50 @@ describe('AccountTestModal', () => {
       mode: 'compact'
     })
   })
+
+  it('Seedream 账号测试展示生图参数面板并提交尺寸/格式/水印等选项', async () => {
+    getAvailableModels.mockResolvedValue([])
+    global.fetch = vi.fn().mockResolvedValue(
+      createStreamResponse([
+        'data: {"type":"test_start","model":"doubao-seedream-5-5-261028"}\n',
+        'data: {"type":"image","image_url":"https://tos.example.com/cat.jpg","mime_type":"image/jpeg · 2496x1664 (2K)"}\n',
+        'data: {"type":"test_complete","success":true}\n'
+      ])
+    ) as any
+
+    const wrapper = mountModal({
+      id: 88,
+      name: 'Seedream Volces',
+      platform: 'seedream',
+      type: 'apikey',
+      status: 'active'
+    })
+    await wrapper.setProps({ show: true })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="seedream-test-options"]').exists()).toBe(true)
+
+    ;(wrapper.vm as any).seedreamSizePreset = '2496x1664'
+    ;(wrapper.vm as any).seedreamOutputFormat = 'png'
+    ;(wrapper.vm as any).seedreamResponseFormat = 'url'
+    ;(wrapper.vm as any).seedreamWatermark = 'off'
+    await (wrapper.vm as any).startTest()
+    await flushPromises()
+    await flushPromises()
+
+    expect(global.fetch).toHaveBeenCalledTimes(1)
+    const [, request] = (global.fetch as any).mock.calls[0]
+    expect(JSON.parse(request.body)).toMatchObject({
+      model_id: 'doubao-seedream-5-5-261028',
+      image_size: '2496x1664',
+      output_format: 'png',
+      response_format: 'url',
+      watermark: false
+    })
+
+    const preview = wrapper.find('img[alt="test-image-1"]')
+    expect(preview.exists()).toBe(true)
+    expect(preview.attributes('src')).toBe('https://tos.example.com/cat.jpg')
+    expect(wrapper.find('a[href="https://tos.example.com/cat.jpg"]').exists()).toBe(true)
+  })
 })

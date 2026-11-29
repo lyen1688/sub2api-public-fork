@@ -1005,6 +1005,62 @@ describe('admin UsageTable deleted-user badge', () => {
     expect(wrapper.text()).not.toContain('Deleted')
     expect(wrapper.text()).toContain('active@test.com')
   })
+
+  it('separates per-image output price from total cost for two-phase image edits', async () => {
+    const textToImgRow = {
+      ...baseImageRow,
+      request_id: 'req-seedream-1k',
+      model: 'doubao-seedream-5-5-261028',
+      billing_mode: 'image',
+      image_count: 1,
+      image_size: '1K',
+      image_input_cost: 0,
+      image_output_cost: 0.13,
+      total_cost: 0.13,
+      rate_multiplier: 0.6,
+      actual_cost: 0.078,
+    }
+    const editsRow = {
+      ...baseImageRow,
+      request_id: 'req-seedream-edits-1k',
+      model: 'doubao-seedream-5-5-261028',
+      billing_mode: 'image',
+      image_count: 1,
+      image_size: '1K',
+      image_input_cost: 0.05,
+      image_output_cost: 0.13,
+      total_cost: 0.18,
+      rate_multiplier: 0.6,
+      actual_cost: 0.108,
+    }
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [textToImgRow, editsRow],
+        loading: false,
+        columns: [],
+        showAccountBilling: false,
+      },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+
+    const triggers = wrapper.findAll('.group.relative')
+    await triggers[0].trigger('mouseenter')
+    await nextTick()
+    const t2iTooltip = wrapper.get('.fixed').text()
+    expect(t2iTooltip).toContain('$0.13000000')
+    expect(t2iTooltip).toContain('$0.07800000')
+
+    await triggers[0].trigger('mouseleave')
+    await triggers[1].trigger('mouseenter')
+    await nextTick()
+    const editsTooltip = wrapper.get('.fixed')
+    const detailRow = (label: string) => editsTooltip.findAll('div.flex').find((item) => item.find('span').text() === label)!
+    expect(detailRow('Per-image price').text()).toContain('$0.13000000')
+    expect(detailRow('Image total price').text()).toContain('$0.18000000')
+    expect(editsTooltip.text()).toContain('$0.05000000')
+    expect(editsTooltip.text()).toContain('$0.10800000')
+    wrapper.unmount()
+  })
 })
 
 describe('admin UsageTable username column', () => {

@@ -244,12 +244,35 @@
               </p>
             </div>
 
-            <!-- Platform Management -->
+            <!-- Platform Management (with Model Category Tabs) -->
             <div class="space-y-3">
-              <label class="input-label mb-0">{{ t('admin.channels.form.platformConfig') }}</label>
-              <div class="flex flex-wrap gap-2">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <label class="input-label mb-0">{{ t('admin.channels.form.platformConfig') }}</label>
+                <div class="inline-flex rounded-lg bg-gray-100 p-0.5 text-xs dark:bg-dark-700">
+                  <button
+                    v-for="cat in channelCategoryTabs"
+                    :key="cat.value"
+                    type="button"
+                    class="rounded-md px-2.5 py-1 font-medium transition-colors"
+                    :class="selectedPlatformCategory === cat.value
+                      ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
+                      : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'"
+                    @click="selectedPlatformCategory = cat.value"
+                  >
+                    {{ cat.label }}
+                    <span v-if="cat.badge" class="ml-1 rounded bg-gray-200 px-1 text-[10px] text-gray-500 dark:bg-dark-500 dark:text-gray-300">{{ cat.badge }}</span>
+                  </button>
+                </div>
+              </div>
+              <div
+                v-if="selectedPlatformCategory === 'video' && visiblePlatformOrder.length === 0"
+                class="rounded-lg border border-dashed border-gray-300 p-3 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400"
+              >
+                {{ t('mediaAdmin.categories.channelVideoReservedDesc') }}
+              </div>
+              <div v-else class="flex flex-wrap gap-2">
                 <label
-                  v-for="p in platformOrder"
+                  v-for="p in visiblePlatformOrder"
                   :key="p"
                   class="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm transition-colors"
                   :class="activePlatforms.includes(p)
@@ -655,7 +678,7 @@ import { apiIntervalsToForm, apiTimePricingToForm, createDefaultTimePricingForm,
 import type { AdminGroup, GroupPlatform } from '@/types'
 import type { Column } from '@/components/common/types'
 import { platformTextClass, platformBadgeLightClass, platformLabel as catalogPlatformLabel } from '@/utils/platformColors'
-import { listPlatformIds, supportsPricingModelSync } from '@/constants/platformCatalog'
+import { listPlatformIds, platformCategoryOf, supportsPricingModelSync } from '@/constants/platformCatalog'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import DataTable from '@/components/common/DataTable.vue'
@@ -798,6 +821,15 @@ let abortController: AbortController | null = null
 // ── Platform config ──
 // 平台清单中的全部具体平台（展示顺序）。
 const platformOrder = computed<GroupPlatform[]>(() => listPlatformIds())
+const selectedPlatformCategory = ref<'text' | 'image' | 'video'>('text')
+const channelCategoryTabs = computed(() => [
+  { value: 'text' as const, label: t('mediaAdmin.categories.text') },
+  { value: 'image' as const, label: t('mediaAdmin.categories.image') },
+  { value: 'video' as const, label: t('mediaAdmin.categories.video'), badge: t('mediaAdmin.categories.reserved') }
+])
+const visiblePlatformOrder = computed<GroupPlatform[]>(() =>
+  platformOrder.value.filter(p => platformCategoryOf(p) === selectedPlatformCategory.value)
+)
 // Composite pricing/mapping may target every concrete schedulable provider.
 const compositePlatforms = platformOrder
 
@@ -889,9 +921,10 @@ function toggleGroupInSection(sectionIdx: number, groupId: number) {
 
 // ── Pricing helpers ──
 function addPricingEntry(sectionIdx: number) {
+  const isMediaImage = form.platforms[sectionIdx]?.platform === 'seedream'
   form.platforms[sectionIdx].model_pricing.push({
     models: [],
-    billing_mode: 'token',
+    billing_mode: isMediaImage ? 'image' : 'token',
     input_price: null,
     output_price: null,
     cache_write_price: null,
@@ -904,6 +937,8 @@ function addPricingEntry(sectionIdx: number) {
     reasoning_effort_multipliers: null,
     image_input_price: null,
     image_output_price: null,
+    per_input_image_price: null,
+    free_input_image_count: null,
     per_request_price: null,
     intervals: [],
     time_pricing: createDefaultTimePricingForm()
@@ -945,6 +980,8 @@ async function syncLatestModels(sectionIdx: number) {
       reasoning_effort_multipliers: null,
       image_input_price: null,
       image_output_price: null,
+      per_input_image_price: null,
+      free_input_image_count: null,
       per_request_price: null,
       intervals: [],
       time_pricing: createDefaultTimePricingForm()
@@ -1134,6 +1171,8 @@ function accountStatsRulesToAPI(): AccountStatsPricingRule[] {
             image_input_price: mTokToPerToken(p.image_input_price),
             image_output_price: mTokToPerToken(p.image_output_price),
             per_request_price: p.per_request_price != null && p.per_request_price !== '' ? Number(p.per_request_price) : null,
+            per_input_image_price: p.per_input_image_price != null && p.per_input_image_price !== '' ? Number(p.per_input_image_price) : null,
+            free_input_image_count: p.free_input_image_count != null && p.free_input_image_count !== '' ? Math.max(0, Math.floor(Number(p.free_input_image_count))) : null,
             intervals: formIntervalsToAPI(p.intervals || []),
             time_pricing: null
           }))
@@ -1182,6 +1221,8 @@ function formToAPI(): { group_ids: number[], model_pricing: ChannelModelPricing[
         image_input_price: mTokToPerToken(entry.image_input_price),
         image_output_price: mTokToPerToken(entry.image_output_price),
         per_request_price: entry.per_request_price != null && entry.per_request_price !== '' ? Number(entry.per_request_price) : null,
+        per_input_image_price: entry.per_input_image_price != null && entry.per_input_image_price !== '' ? Number(entry.per_input_image_price) : null,
+        free_input_image_count: entry.free_input_image_count != null && entry.free_input_image_count !== '' ? Math.max(0, Math.floor(Number(entry.free_input_image_count))) : null,
         intervals: formIntervalsToAPI(entry.intervals || []),
         time_pricing: formTimePricingToAPI(entry.time_pricing)
       })
@@ -1279,6 +1320,8 @@ function apiToForm(channel: Channel): PlatformSection[] {
         image_input_price: perTokenToMTok(p.image_input_price),
         image_output_price: perTokenToMTok(p.image_output_price),
         per_request_price: p.per_request_price,
+        per_input_image_price: p.per_input_image_price ?? null,
+        free_input_image_count: p.free_input_image_count ?? null,
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: apiTimePricingToForm(p.time_pricing)
       } as PricingFormEntry))
@@ -1397,6 +1440,7 @@ function resetForm() {
   form.platforms = []
   form.apply_pricing_to_account_stats = false
   activeTab.value = 'basic'
+  selectedPlatformCategory.value = 'text'
   ruleAccountSearchRunner.clearAll()
   clearAllRuleAccountSearchState()
   ruleAccountNameCache.value = {}
@@ -1421,6 +1465,14 @@ async function openEditDialog(channel: Channel) {
   // Must load groups first so apiToForm can map groupID → platform
   await Promise.all([loadGroups(), loadAllChannelsForConflict()])
   form.platforms = apiToForm(channel)
+  const enabledCats = new Set(form.platforms.filter(s => s.enabled).map(s => platformCategoryOf(s.platform)))
+  if (enabledCats.has('text') || enabledCats.size === 0) {
+    selectedPlatformCategory.value = 'text'
+  } else if (enabledCats.has('image')) {
+    selectedPlatformCategory.value = 'image'
+  } else {
+    selectedPlatformCategory.value = 'video'
+  }
 
   // Distribute channel-level rules into per-platform sections
   distributeRulesToPlatforms(channel.account_stats_pricing_rules || [])
@@ -1474,6 +1526,8 @@ function distributeRulesToPlatforms(apiRules: AccountStatsPricingRule[]) {
         image_input_price: perTokenToMTok(p.image_input_price),
         image_output_price: perTokenToMTok(p.image_output_price),
         per_request_price: p.per_request_price,
+        per_input_image_price: p.per_input_image_price ?? null,
+        free_input_image_count: p.free_input_image_count ?? null,
         intervals: apiIntervalsToForm(p.intervals || []),
         time_pricing: createDefaultTimePricingForm()
       } as PricingFormEntry))
@@ -1570,14 +1624,19 @@ async function handleSubmit() {
     }
   }
 
-  // 校验 per_request/image 模式必须有价格 (只校验启用的平台)
+  // 校验 per_request/image 模式必须有价格 (只校验启用的平台，包含账号统计定价规则)
   for (const section of form.platforms.filter(s => s.enabled)) {
-    for (const entry of section.model_pricing) {
+    const entries = [
+      ...section.model_pricing,
+      ...section.account_stats_pricing_rules.flatMap(rule => rule.pricing),
+    ]
+    for (const entry of entries) {
       if (entry.models.length === 0) continue
       if ((entry.billing_mode === 'per_request' || entry.billing_mode === 'image') &&
           (entry.per_request_price == null || entry.per_request_price === '') &&
           (!entry.intervals || entry.intervals.length === 0)) {
         appStore.showError(t('admin.channels.form.perRequestPriceRequired'))
+        activeTab.value = section.platform
         return
       }
     }
@@ -1620,6 +1679,19 @@ async function handleSubmit() {
         appStore.showError(`${platformLabel} - ${modelLabel}: ${intervalErr}`)
         activeTab.value = section.platform
         return
+      }
+    }
+    for (const rule of section.account_stats_pricing_rules) {
+      for (const entry of rule.pricing) {
+        if (!entry.intervals || entry.intervals.length === 0) continue
+        const intervalErr = validateIntervals(entry.intervals, entry.billing_mode, t)
+        if (intervalErr) {
+          const platformLabel = t('admin.groups.platforms.' + section.platform, catalogPlatformLabel(section.platform))
+          const modelLabel = entry.models.join(', ') || t('admin.channels.form.unnamed')
+          appStore.showError(`${platformLabel} - ${modelLabel}: ${intervalErr}`)
+          activeTab.value = section.platform
+          return
+        }
       }
     }
   }

@@ -43,6 +43,9 @@ func (h *BackupHandler) UpdateS3Config(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
+	if h.imageStorage != nil {
+		h.imageStorage.Invalidate()
+	}
 	response.Success(c, cfg)
 }
 

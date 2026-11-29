@@ -100,3 +100,36 @@ func TestAPIKeyService_SnapshotRoundTrip_PreservesWebSearchPricePerCall(t *testi
 	require.NotNil(t, roundTrip.Group.WebSearchPricePerCall)
 	require.InDelta(t, 0.008, *roundTrip.Group.WebSearchPricePerCall, 1e-12)
 }
+
+func TestCalculateOpenAIRecordUsageCostWebSearchAppliesModelRateMultiplier(t *testing.T) {
+	t.Parallel()
+	svc := &OpenAIGatewayService{billingService: &BillingService{}}
+	groupID := int64(12)
+	group := &Group{
+		ID:             groupID,
+		Platform:       PlatformOpenAI,
+		RateMultiplier: 1.0,
+		ModelRateMultipliers: map[string]float64{
+			"gpt-5.6-sol": 0.2,
+		},
+	}
+	apiKey := &APIKey{ID: 2, GroupID: &groupID, Group: group}
+	result := &OpenAIForwardResult{Model: "gpt-5.6-sol", UpstreamModel: "gpt-5.6-sol", WebSearchCalls: 1}
+
+	// 模型独立倍率 0.2x 应覆盖基础倍率 1.0，使单次默认搜索费 0.01 * 0.2 = 0.002，与日志展示倍率一致
+	cost, err := svc.calculateOpenAIRecordUsageCost(
+		context.Background(),
+		result,
+		apiKey,
+		[]string{"gpt-5.6-sol"},
+		0.2, 0.2, 0.2, 1.0,
+		UsageTokens{},
+		"",
+		boolPtr(false),
+		false,
+		time.Time{},
+	)
+	require.NoError(t, err)
+	require.InDelta(t, 0.01, cost.TotalCost, 1e-12)
+	require.InDelta(t, 0.002, cost.ActualCost, 1e-12)
+}

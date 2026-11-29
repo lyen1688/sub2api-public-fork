@@ -12,6 +12,85 @@ import (
 )
 
 // ---------------------------------------------------------------------------
+// Test compatibility wrappers for legacy signature tests
+// ---------------------------------------------------------------------------
+
+func tryCustomRules(
+	channel *Channel, accountID, groupID int64,
+	platform, model string, tokens UsageTokens, requestCount int,
+	reasoningEfforts ...string,
+) *float64 {
+	return tryCustomRulesWithImageDetails(channel, accountID, groupID, platform, model, tokens, requestCount, 0, "", nil, reasoningEfforts...)
+}
+
+func resolveAccountStatsCost(
+	ctx context.Context,
+	channelService *ChannelService,
+	billingService *BillingService,
+	accountID int64,
+	groupID int64,
+	upstreamModel string,
+	tokens UsageTokens,
+	requestCount int,
+	totalCost float64,
+	serviceTier string,
+	pricingAt time.Time,
+	longContextPricingEnabled bool,
+	upstreamPriceFactor float64,
+	reasoningEfforts ...string,
+) *float64 {
+	return resolveAccountStatsCostWithImageDetails(
+		ctx, channelService, billingService, accountID, groupID, upstreamModel,
+		tokens, requestCount, 0, "", nil, totalCost, serviceTier, pricingAt,
+		longContextPricingEnabled, upstreamPriceFactor, reasoningEfforts...,
+	)
+}
+
+func calculateStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int) *float64 {
+	return calculateStatsCostWithImageInput(pricing, tokens, requestCount, 0)
+}
+
+func calculateStatsCostWithImageInput(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int, inputImageCount int) *float64 {
+	return calculateStatsCostWithImageDetails(pricing, tokens, requestCount, inputImageCount, "", nil)
+}
+
+func applyAccountStatsCost(
+	ctx context.Context,
+	usageLog *UsageLog,
+	cs *ChannelService, bs *BillingService,
+	accountID int64, groupID int64,
+	upstreamModel, requestedModel string,
+	tokens UsageTokens,
+	totalCost float64,
+	pricingAt time.Time,
+	longContextPricingEnabled bool,
+	upstreamPriceFactor float64,
+) {
+	applyAccountStatsCostWithImageDetails(
+		ctx, usageLog, cs, bs, accountID, groupID, upstreamModel, requestedModel,
+		tokens, totalCost, pricingAt, longContextPricingEnabled, upstreamPriceFactor, "", 0, "", nil,
+	)
+}
+
+func applyAccountStatsCostWithImageInput(
+	ctx context.Context,
+	usageLog *UsageLog,
+	cs *ChannelService, bs *BillingService,
+	accountID int64, groupID int64,
+	upstreamModel, requestedModel string,
+	tokens UsageTokens,
+	totalCost float64,
+	pricingAt time.Time,
+	reasoningEffort string,
+	imageInputCount int,
+) {
+	applyAccountStatsCostWithImageDetails(
+		ctx, usageLog, cs, bs, accountID, groupID, upstreamModel, requestedModel,
+		tokens, totalCost, pricingAt, true, 1, reasoningEffort, imageInputCount, "", nil,
+	)
+}
+
+// ---------------------------------------------------------------------------
 // matchAccountStatsRule
 // ---------------------------------------------------------------------------
 

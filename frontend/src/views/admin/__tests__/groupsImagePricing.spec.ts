@@ -28,10 +28,19 @@ describe("groups image pricing platform support", () => {
     expect(supportsImagePricingPlatform("anthropic")).toBe(false);
   });
 
-  it("defaults image generation on for Grok and Gemini-family groups only", () => {
+  it("includes Seedream image groups and defaults image generation on", () => {
+    expect(supportsImagePricingPlatform("seedream")).toBe(true);
+    expect(imagePricingPlatforms.has("seedream")).toBe(true);
+    expect(defaultAllowImageGenerationForPlatform("seedream")).toBe(true);
+    expect(getImagePricePlaceholder("seedream", "image_price_1k")).toBe("0.13");
+    expect(getImagePricePlaceholder("seedream", "image_price_2k")).toBe("0.23");
+  });
+
+  it("defaults image generation on for Grok, Gemini-family, and Seedream image groups", () => {
     expect(defaultAllowImageGenerationForPlatform("grok")).toBe(true);
     expect(defaultAllowImageGenerationForPlatform("gemini")).toBe(true);
     expect(defaultAllowImageGenerationForPlatform("antigravity")).toBe(true);
+    expect(defaultAllowImageGenerationForPlatform("seedream")).toBe(true);
     expect(defaultAllowImageGenerationForPlatform("composite")).toBe(false);
     expect(defaultAllowImageGenerationForPlatform("openai")).toBe(false);
   });

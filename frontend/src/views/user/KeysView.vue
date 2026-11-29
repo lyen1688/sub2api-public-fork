@@ -167,8 +167,9 @@
                   :name="row.group.name"
                   :platform="row.group.platform"
                   :subscription-type="row.group.subscription_type"
-                  :rate-multiplier="row.group.rate_multiplier"
-                  :user-rate-multiplier="userGroupRates[row.group.id]"
+                  :rate-multiplier="effectiveKeyGroupBaseRate(row.group)"
+                  :model-rate-multipliers="row.group.model_rate_multipliers"
+                  :user-rate-multiplier="effectiveKeyGroupUserRate(row.group, userGroupRates[row.group.id])"
                   :peak-rate-enabled="row.group.peak_rate_enabled"
                   :peak-start="row.group.peak_start"
                   :peak-end="row.group.peak_end"
@@ -563,6 +564,7 @@
                 :platform="(option as unknown as GroupOption).platform"
                 :subscription-type="(option as unknown as GroupOption).subscriptionType"
                 :rate-multiplier="(option as unknown as GroupOption).rate"
+                :model-rate-multipliers="(option as unknown as GroupOption).modelRateMultipliers"
                 :user-rate-multiplier="(option as unknown as GroupOption).userRate"
                 :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
                 :peak-start="(option as unknown as GroupOption).peakStart"
@@ -577,6 +579,7 @@
                 :platform="(option as unknown as GroupOption).platform"
                 :subscription-type="(option as unknown as GroupOption).subscriptionType"
                 :rate-multiplier="(option as unknown as GroupOption).rate"
+                :model-rate-multipliers="(option as unknown as GroupOption).modelRateMultipliers"
                 :user-rate-multiplier="(option as unknown as GroupOption).userRate"
                 :peak-rate-enabled="(option as unknown as GroupOption).peakRateEnabled"
                 :peak-start="(option as unknown as GroupOption).peakStart"
@@ -1185,6 +1188,7 @@
               :platform="option.platform"
               :subscription-type="option.subscriptionType"
               :rate-multiplier="option.rate"
+              :model-rate-multipliers="option.modelRateMultipliers"
               :user-rate-multiplier="option.userRate"
               :peak-rate-enabled="option.peakRateEnabled"
               :peak-start="option.peakStart"
@@ -1217,6 +1221,7 @@ import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 
 const { t } = useI18n()
 import { keysAPI, authAPI, usageAPI, userGroupsAPI } from '@/api'
+import { resolveGroupDisplayRates } from '@/utils/customGroupRateDisplay'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
 import BulkEditKeysModal from '@/components/keys/BulkEditKeysModal.vue'
@@ -1258,6 +1263,7 @@ interface GroupOption {
   label: string
   description: string | null
   rate: number
+  modelRateMultipliers?: Record<string, number> | null
   userRate: number | null
   peakRateEnabled: boolean
   peakStart: string
@@ -1521,20 +1527,35 @@ const onStatusFilterChange = (value: string | number | boolean | null) => {
 }
 
 // Convert groups to Select options format with rate multiplier and subscription type
+const effectiveKeyGroupBaseRate = (group: { platform: string; rate_multiplier: number; image_rate_independent?: boolean; image_rate_multiplier?: number }): number => {
+  return resolveGroupDisplayRates(group).baseRate
+}
+
+const effectiveKeyGroupUserRate = (
+  group: { platform: string; rate_multiplier: number; image_rate_independent?: boolean; image_rate_multiplier?: number },
+  userRate?: number | null
+): number | null => {
+  return resolveGroupDisplayRates(group, userRate).effectiveUserRate
+}
+
 const groupOptions = computed(() =>
-  groups.value.map((group) => ({
-    value: group.id,
-    label: group.name,
-    description: group.description,
-    rate: group.rate_multiplier,
-    userRate: userGroupRates.value[group.id] ?? null,
-    peakRateEnabled: group.peak_rate_enabled,
-    peakStart: group.peak_start,
-    peakEnd: group.peak_end,
-    peakRateMultiplier: group.peak_rate_multiplier,
-    subscriptionType: group.subscription_type,
-    platform: group.platform
-  }))
+  groups.value.map((group) => {
+    const displayRates = resolveGroupDisplayRates(group, userGroupRates.value[group.id] ?? null)
+    return {
+      value: group.id,
+      label: group.name,
+      description: group.description,
+      rate: displayRates.baseRate,
+      modelRateMultipliers: group.model_rate_multipliers ?? null,
+      userRate: displayRates.effectiveUserRate,
+      peakRateEnabled: group.peak_rate_enabled,
+      peakStart: group.peak_start,
+      peakEnd: group.peak_end,
+      peakRateMultiplier: group.peak_rate_multiplier,
+      subscriptionType: group.subscription_type,
+      platform: group.platform
+    }
+  })
 )
 
 const createProvider = ref<KeyGroupProvider>('anthropic')

@@ -85,6 +85,14 @@
             <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('admin.backup.imageStorage.prefix') }}</label>
             <input v-model="imageStorageForm.prefix" class="input w-full" placeholder="images/" />
           </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('mediaAdmin.storage.videoPrefix') }}</label>
+            <input v-model="imageStorageForm.video_prefix" class="input w-full" placeholder="videos/" />
+          </div>
+          <label class="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300 md:col-span-2">
+            <input v-model="imageStorageForm.prefer_upstream_url" type="checkbox" />
+            <span>{{ t('mediaAdmin.storage.preferUpstreamUrl') }}</span>
+          </label>
 
           <template v-if="!imageStorageForm.reuse_backup_s3">
             <div>
@@ -466,9 +474,11 @@ const imageStorageForm = ref<ImageStorageConfig>({
   reuse_backup_s3: true,
   bucket: '',
   prefix: 'images/',
+  video_prefix: 'videos/',
   public_base_url: '',
   presign_expiry_hours: 24,
   max_download_bytes: 33554432,
+  prefer_upstream_url: true,
   endpoint: '',
   region: 'auto',
   access_key_id: '',
@@ -694,6 +704,8 @@ async function loadImageStorageConfig() {
     imageStorageForm.value = {
       ...config,
       prefix: config.prefix || 'images/',
+      video_prefix: config.video_prefix || 'videos/',
+      prefer_upstream_url: config.prefer_upstream_url ?? true,
       region: config.region || 'auto',
       secret_access_key: '',
     }

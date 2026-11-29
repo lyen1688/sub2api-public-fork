@@ -278,6 +278,33 @@
             {{ spec.display_name }}
           </button>
         </div>
+
+        <!-- 媒体模型专属平台（图片 / 视频预留） -->
+        <div class="mt-2 rounded-lg border border-dashed border-gray-200 bg-gray-50/70 p-2 dark:border-dark-600 dark:bg-dark-800/50" data-testid="platform-row-media">
+          <div class="mb-1.5 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400">
+            <span>{{ t('mediaAdmin.accountModal.mediaSectionTitle') }}</span>
+            <span class="rounded bg-gray-200/80 px-1.5 py-0.5 text-[10px] dark:bg-dark-600">{{ t('mediaAdmin.accountModal.videoReservedBadge') }}</span>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="spec in mediaPlatforms"
+              :key="spec.id"
+              type="button"
+              :data-testid="`platform-button-${spec.id}`"
+              @click="selectMediaPlatform(spec.id)"
+              :class="[
+                'flex items-center justify-center gap-2 rounded-md px-3 py-2 text-sm font-medium transition-all',
+                form.platform === spec.id
+                  ? 'bg-white text-primary-600 shadow-sm ring-1 ring-primary-300 dark:bg-dark-600 dark:text-primary-400 dark:ring-primary-700'
+                  : 'bg-gray-100 text-gray-600 hover:text-gray-900 dark:bg-dark-700 dark:text-gray-400 dark:hover:text-gray-200'
+              ]"
+            >
+              <PlatformIcon :platform="spec.id" size="sm" />
+              {{ spec.display_name }}
+              <span class="rounded bg-primary-100 px-1 text-[10px] text-primary-700 dark:bg-primary-900/40 dark:text-primary-300">{{ t('mediaAdmin.accountModal.imageBadge') }}</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Account Type Selection (Anthropic) -->
@@ -4315,6 +4342,8 @@ const apiKeyBaseUrlPlaceholder = computed(() => {
       return 'https://api.x.ai/v1'
     case 'typesafe':
       return 'https://api.typesafe.ai'
+    case 'seedream':
+      return 'https://ark.cn-beijing.volces.com/api/v3'
     default:
       return 'https://api.anthropic.com'
   }
@@ -4339,6 +4368,8 @@ const apiKeyValuePlaceholder = computed(() => {
       return 'sk-...'
     case 'typesafe':
       return 'ts-...'
+    case 'seedream':
+      return 'ark-...'
     default:
       return isMultiProtocolPlatform.value ? 'sk-...' : 'sk-ant-...'
   }
@@ -4466,6 +4497,17 @@ const isGenericMultiProtocolPlatform = computed(
 const extraMultiProtocolPlatforms = computed(() =>
   listPlatforms().filter(spec => !!spec.multi_protocol && !isCNProviderPlatform(spec.id) && spec.id !== 'opencode_go')
 )
+const mediaPlatforms = computed(() =>
+  listPlatforms().filter(spec => spec.gateway === 'media')
+)
+const selectMediaPlatform = (platformId: string) => {
+  form.platform = platformId as AccountPlatform
+  form.type = 'apikey'
+  accountCategory.value = 'apikey'
+  if (platformId === 'seedream' && !apiKeyBaseUrl.value.trim()) {
+    apiKeyBaseUrl.value = 'https://ark.cn-beijing.volces.com/api/v3'
+  }
+}
 const genericAccountModes = computed(() => providerAccountModes(form.platform))
 // 按模型分流的供应商（OpenCode 等）：adaptive 账号携带 protocol_rules。
 const routesByModel = computed(() => providerRoutesByModel(form.platform))
@@ -5205,6 +5247,8 @@ watch(
               ? 'https://api.x.ai/v1'
               : newPlatform === 'typesafe'
                 ? 'https://api.typesafe.ai'
+              : newPlatform === 'seedream'
+                ? 'https://ark.cn-beijing.volces.com/api/v3'
               : 'https://api.anthropic.com'
     }
     // Clear model-related settings
@@ -6183,7 +6227,9 @@ const handleSubmit = async () => {
           ? 'https://api.x.ai/v1'
           : form.platform === 'typesafe'
             ? 'https://api.typesafe.ai'
-          : 'https://api.anthropic.com'
+            : form.platform === 'seedream'
+              ? 'https://ark.cn-beijing.volces.com/api/v3'
+              : 'https://api.anthropic.com'
 
   // Build credentials with optional model mapping
   const credentials: Record<string, unknown> = {

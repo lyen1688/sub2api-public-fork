@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 
 	"golang.org/x/net/http/httpguts"
@@ -79,7 +80,7 @@ func (a *Account) IsHeaderOverrideEligible() bool {
 		return false
 	}
 	switch {
-	case a.Platform == PlatformAnthropic, a.Platform == PlatformOpenAI, IsMultiProtocolAPIKeyProvider(a.Platform):
+	case a.Platform == PlatformAnthropic, a.Platform == PlatformOpenAI, IsMultiProtocolAPIKeyProvider(a.Platform), domain.IsMediaPlatform(a.Platform):
 		return a.Type == AccountTypeAPIKey
 	case a.Platform == PlatformGrok:
 		return a.Type == AccountTypeAPIKey || a.Type == AccountTypeOAuth

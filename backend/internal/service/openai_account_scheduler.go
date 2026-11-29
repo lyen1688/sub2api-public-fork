@@ -2362,7 +2362,9 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	// Images 调度不装门；其他使用 Responses 能力的文本请求（包括原生远程压缩）
 	// 仍须装门。其余媒体路径通过 WithOpenAIProfitControlSuppressed 显式跳过。
 	if requiredImageCapability == "" {
-		ctx = s.withOpenAIProfitControlGate(ctx, groupID)
+		mapping, routingModel := resolveChannelMappingForRouting(ctx, s.channelService, groupID, requestedModel)
+		ctx = s.withOpenAIProfitControlGateForModel(ctx, groupID, profitControlBillingModel(mapping.BillingModelSource, requestedModel, routingModel))
+		ctx = withProfitControlChannelMappingProtection(ctx, mapping.BillingModelSource, requestedModel, routingModel, mapping.Mapped, s.resolver, s.channelService, groupID)
 	}
 	platform = NormalizeOpenAICompatiblePlatform(platform)
 	decision := OpenAIAccountScheduleDecision{}

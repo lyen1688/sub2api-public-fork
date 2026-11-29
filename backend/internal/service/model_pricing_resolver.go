@@ -32,6 +32,10 @@ type ResolvedPricing struct {
 	// 按次/图片模式：默认价格（未命中层级时使用）
 	DefaultPerRequestPrice float64
 
+	// 图片模式两段式计费：单张输入图单价（$/张）及免收张数
+	PerInputImagePrice  *float64
+	FreeInputImageCount *int
+
 	// 来源标识
 	Source string // "channel", "litellm", "fallback"
 
@@ -283,6 +287,14 @@ func (r *ModelPricingResolver) applyRequestTierOverrides(chPricing *ChannelModel
 	if chPricing.PerRequestPrice != nil {
 		resolved.DefaultPerRequestPrice = *chPricing.PerRequestPrice
 	}
+	if chPricing.PerInputImagePrice != nil {
+		v := *chPricing.PerInputImagePrice
+		resolved.PerInputImagePrice = &v
+	}
+	if chPricing.FreeInputImageCount != nil {
+		v := *chPricing.FreeInputImageCount
+		resolved.FreeInputImageCount = &v
+	}
 }
 
 // filterValidIntervals 过滤掉所有价格字段都为空的无效 interval。
@@ -385,14 +397,23 @@ func intervalToModelPricing(iv *PricingInterval, base *ModelPricing, chPricing *
 	return pricing
 }
 
-// GetRequestTierPrice 根据层级标签获取按次价格
-func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
+// LookupRequestTierPrice 根据层级标签获取按次价格（区分显式 $0 与未命中）
+func (r *ModelPricingResolver) LookupRequestTierPrice(resolved *ResolvedPricing, tierLabel string) (float64, bool) {
+	if resolved == nil || tierLabel == "" {
+		return 0, false
+	}
 	for _, tier := range resolved.RequestTiers {
-		if tier.TierLabel == tierLabel && tier.PerRequestPrice != nil {
-			return *tier.PerRequestPrice
+		if strings.EqualFold(tier.TierLabel, tierLabel) && tier.PerRequestPrice != nil {
+			return *tier.PerRequestPrice, true
 		}
 	}
-	return 0
+	return 0, false
+}
+
+// GetRequestTierPrice 根据层级标签获取按次价格
+func (r *ModelPricingResolver) GetRequestTierPrice(resolved *ResolvedPricing, tierLabel string) float64 {
+	price, _ := r.LookupRequestTierPrice(resolved, tierLabel)
+	return price
 }
 
 // GetRequestTierPriceByContext 根据 context token 数获取按次价格

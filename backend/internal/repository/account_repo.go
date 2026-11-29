@@ -1033,7 +1033,15 @@ func (r *accountRepository) accountListFilteredQuery(platform, accountType, stat
 	q := r.client.Account.Query()
 
 	if platform != "" {
-		q = q.Where(dbaccount.PlatformEQ(platform))
+		if catPlatforms, isCat := service.AdminCategoryPlatformFilter(platform, false); isCat {
+			if len(catPlatforms) == 0 {
+				q = q.Where(dbaccount.PlatformEQ("__empty_category__"))
+			} else {
+				q = q.Where(dbaccount.PlatformIn(catPlatforms...))
+			}
+		} else {
+			q = q.Where(dbaccount.PlatformEQ(platform))
+		}
 	}
 	if accountType != "" {
 		q = q.Where(dbaccount.TypeEQ(accountType))
@@ -1170,7 +1178,15 @@ func (r *accountRepository) ListOpsAccountsForStats(ctx context.Context, platfor
 
 	q := r.client.Account.Query()
 	if platformFilter = strings.TrimSpace(platformFilter); platformFilter != "" {
-		q = q.Where(dbaccount.PlatformEQ(platformFilter))
+		if catPlatforms, isCat := service.AdminCategoryPlatformFilter(platformFilter, false); isCat {
+			if len(catPlatforms) == 0 {
+				q = q.Where(dbaccount.PlatformEQ("__empty_category__"))
+			} else {
+				q = q.Where(dbaccount.PlatformIn(catPlatforms...))
+			}
+		} else {
+			q = q.Where(dbaccount.PlatformEQ(platformFilter))
+		}
 	}
 	if groupIDFilter != nil && *groupIDFilter > 0 {
 		q = q.Where(dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(*groupIDFilter)))

@@ -377,3 +377,27 @@ func TestConflictingFieldMultipartPreambleAndMalformedParts(t *testing.T) {
 	_, conflict = ConflictingField(contentType, body)
 	require.False(t, conflict, "filename* must not be treated as an extended field name")
 }
+
+func TestConflictingFieldAllowsRepeatedSeedreamImageURLs(t *testing.T) {
+	contentType, body := rawMultipart(
+		"",
+		textPart("model", "seedream-5-5"),
+		textPart("prompt", "merge two reference images"),
+		textPart("image_urls", "https://example.com/ref1.png"),
+		textPart("image_urls", "https://example.com/ref2.png"),
+	)
+	field, conflict := ConflictingField(contentType, body)
+	require.False(t, conflict, "repeated image_urls in multipart must be accepted, got conflict on %q", field)
+
+	// 标量计费参数重复仍必须拦截
+	contentTypeDupScalar, bodyDupScalar := rawMultipart(
+		"",
+		textPart("model", "seedream-5-5"),
+		textPart("image_urls", "https://example.com/ref1.png"),
+		textPart("size", "1024x1024"),
+		textPart("size", "2048x2048"),
+	)
+	gotField, hasConflict := ConflictingField(contentTypeDupScalar, bodyDupScalar)
+	require.True(t, hasConflict)
+	require.Equal(t, "size", gotField)
+}

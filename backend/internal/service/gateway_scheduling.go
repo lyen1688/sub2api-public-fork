@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -74,6 +75,9 @@ func (s *GatewayService) SelectAccountForModelWithExclusions(ctx context.Context
 			"model", requestedModel)
 		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
+	channelMapping, routingModel := resolveChannelMappingForRouting(ctx, s.channelService, groupID, requestedModel)
+	ctx = s.withGatewayProfitControlGateForModel(ctx, groupID, profitControlBillingModel(channelMapping.BillingModelSource, requestedModel, routingModel))
+	ctx = withProfitControlChannelMappingProtection(ctx, channelMapping.BillingModelSource, requestedModel, routingModel, channelMapping.Mapped, s.resolver, s.channelService, groupID)
 
 	// anthropic/gemini 分组支持混合调度（包含启用了 mixed_scheduling 的 antigravity 账户）
 	// 注意：强制平台模式不走混合调度
@@ -127,6 +131,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			"model", requestedModel)
 		return nil, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", ErrNoAvailableAccounts, requestedModel)
 	}
+	channelMapping, routingModel := resolveChannelMappingForRouting(ctx, s.channelService, groupID, requestedModel)
+	ctx = s.withGatewayProfitControlGateForModel(ctx, groupID, profitControlBillingModel(channelMapping.BillingModelSource, requestedModel, routingModel))
+	ctx = withProfitControlChannelMappingProtection(ctx, channelMapping.BillingModelSource, requestedModel, routingModel, channelMapping.Mapped, s.resolver, s.channelService, groupID)
 
 	var stickyAccountID int64
 	var stickySource string
@@ -971,12 +978,18 @@ func (s *GatewayService) checkClaudeCodeRestriction(ctx context.Context, groupID
 }
 
 func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, group *Group, requestedModel string) (string, bool, error) {
+	rejectMedia := func(platform string, forced bool) (string, bool, error) {
+		if spec, ok := domain.LookupPlatform(platform); ok && spec.Gateway == domain.PlatformGatewayMedia {
+			return "", forced, fmt.Errorf("%w: platform %s is not supported on text gateway endpoints", ErrNoAvailableAccounts, platform)
+		}
+		return platform, forced, nil
+	}
 	forcePlatform, hasForcePlatform := ctx.Value(ctxkey.ForcePlatform).(string)
 	if hasForcePlatform && forcePlatform != "" {
-		return forcePlatform, true, nil
+		return rejectMedia(forcePlatform, true)
 	}
 	if platform, ok := ResolvedTargetPlatformFromContext(ctx); ok {
-		return platform, false, nil
+		return rejectMedia(platform, false)
 	}
 	if group != nil {
 		if group.Platform == PlatformComposite {
@@ -987,9 +1000,9 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 			if !ok {
 				return "", false, fmt.Errorf("%w supporting model: %s (composite target platform unknown)", ErrNoAvailableAccounts, requestedModel)
 			}
-			return decision.TargetPlatform, false, nil
+			return rejectMedia(decision.TargetPlatform, false)
 		}
-		return group.Platform, false, nil
+		return rejectMedia(group.Platform, false)
 	}
 	if groupID != nil {
 		group, err := s.resolveGroupByID(ctx, *groupID)
@@ -1004,9 +1017,9 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 			if !ok {
 				return "", false, fmt.Errorf("%w supporting model: %s (composite target platform unknown)", ErrNoAvailableAccounts, requestedModel)
 			}
-			return decision.TargetPlatform, false, nil
+			return rejectMedia(decision.TargetPlatform, false)
 		}
-		return group.Platform, false, nil
+		return rejectMedia(group.Platform, false)
 	}
 	return PlatformAnthropic, false, nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -842,11 +843,49 @@ func (s *AccountTestService) fetchUpstreamModelListRequest(ctx context.Context, 
 		}
 		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream model list response was not valid JSON", err)
 	}
+	if account.Platform == PlatformSeedream {
+		models = filterSeedreamImageModelIDs(models, body)
+	}
 	if len(models) == 0 {
 		return nil, nil, req, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
 	}
 
 	return models, body, req, nil
+}
+
+// filterSeedreamImageModelIDs 过滤火山方舟 /api/v3/models 返回列表，仅保留图像创作类模型（如 seedream/seededit 系列），
+// 剔除同方舟账号下的纯文本或视频大模型（如 deepseek-*、doubao-pro-*、kimi-*、glm-*），避免跨类目重复维护或污染 Composite 路由。
+func filterSeedreamImageModelIDs(models []string, rawBody []byte) []string {
+	imageTagged := make(map[string]bool)
+	if dataArr := gjson.GetBytes(rawBody, "data"); dataArr.IsArray() {
+		for _, item := range dataArr.Array() {
+			id := strings.TrimSpace(item.Get("id").String())
+			if id == "" {
+				continue
+			}
+			domainVal := strings.ToLower(strings.TrimSpace(item.Get("domain").String()))
+			taskVal := strings.ToLower(strings.TrimSpace(item.Get("task_type").String()))
+			if strings.Contains(domainVal, "image") || strings.Contains(domainVal, "vision_gen") ||
+				strings.Contains(taskVal, "text_to_image") || strings.Contains(taskVal, "image_to_image") || strings.Contains(taskVal, "t2i") {
+				imageTagged[id] = true
+			}
+		}
+	}
+	filtered := make([]string, 0, len(models))
+	for _, id := range models {
+		lower := strings.ToLower(strings.TrimSpace(id))
+		if lower == "" {
+			continue
+		}
+		if imageTagged[id] ||
+			strings.Contains(lower, "seedream") ||
+			strings.Contains(lower, "seededit") ||
+			strings.Contains(lower, "-t2i") ||
+			strings.Contains(lower, "-i2i") {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered
 }
 
 func (s *AccountTestService) saveGrokCatalogObservation(ctx context.Context, account *Account, observation *GrokCatalogObservation) error {
@@ -1006,11 +1045,51 @@ func (s *AccountTestService) buildUpstreamModelsRequest(ctx context.Context, acc
 		return s.buildGeminiUpstreamModelsRequest(ctx, account)
 	case account.IsAnthropic():
 		return s.buildAnthropicUpstreamModelsRequest(ctx, account)
+	case account.Platform == PlatformSeedream:
+		return s.buildSeedreamUpstreamModelsRequest(ctx, account)
 	default:
 		return nil, newUpstreamModelSyncUnsupportedError(
 			fmt.Sprintf("Unsupported platform for upstream model sync: %s", account.Platform), nil,
 		)
 	}
+}
+
+func (s *AccountTestService) buildSeedreamUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {
+	if account == nil {
+		return nil, newUpstreamModelSyncConfigError("Account is required", nil)
+	}
+	if account.Type != AccountTypeAPIKey {
+		return nil, newUpstreamModelSyncUnsupportedError(
+			fmt.Sprintf("Unsupported Seedream account type for upstream model sync: %s", account.Type), nil,
+		)
+	}
+	apiKey := strings.TrimSpace(account.GetCredential("api_key"))
+	if apiKey == "" {
+		return nil, newUpstreamModelSyncConfigError("No Seedream API key is available", nil)
+	}
+	baseURL := strings.TrimSpace(account.GetCredential("base_url"))
+	if baseURL == "" {
+		baseURL = DefaultSeedreamBaseURL
+	}
+	normalizedBaseURL, err := s.validateUpstreamBaseURL(baseURL)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid Seedream base URL", err)
+	}
+	trimmedBase := strings.TrimRight(normalizedBaseURL, "/")
+	trimmedBase = strings.TrimSuffix(trimmedBase, "/images/generations")
+	trimmedBase = strings.TrimRight(trimmedBase, "/")
+	modelsURL := trimmedBase + "/models"
+	if !strings.HasSuffix(trimmedBase, "/api/v3") && !strings.HasSuffix(trimmedBase, "/v3") && !strings.HasSuffix(trimmedBase, "/v1") {
+		modelsURL = trimmedBase + "/api/v3/models"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil, newUpstreamModelSyncConfigError("Invalid Seedream model list URL", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	account.ApplyHeaderOverrides(withoutHeaderOverrideRequestScope(req.Context()), req.Header)
+	return req, nil
 }
 
 func (s *AccountTestService) buildGrokUpstreamModelsRequest(ctx context.Context, account *Account) (*http.Request, error) {

@@ -161,5 +161,8 @@ func RegisterUserRoutes(
 			monitorV2.GET("/errors", h.ChannelMonitorV2.Errors)
 			monitorV2.GET("/users", h.ChannelMonitorV2.Users)
 		}
+
+		// 本地二开：媒体创作记录
+		registerCustomCreationRecordRoutes(authenticated, h)
 	}
 }

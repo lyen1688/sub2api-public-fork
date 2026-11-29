@@ -49,8 +49,16 @@ type OpenAIGatewayHandler struct {
 	opsService                 *service.OpsService
 	concurrencyHelper          *ConcurrencyHelper
 	imageLimiter               *imageConcurrencyLimiter
+	creationService            *service.MediaCreationService
 	maxAccountSwitches         int
 	cfg                        *config.Config
+}
+
+// SetCreationService 注入媒体创作记录异步服务。
+func (h *OpenAIGatewayHandler) SetCreationService(svc *service.MediaCreationService) {
+	if h != nil {
+		h.creationService = svc
+	}
 }
 
 type openAIWSTurnChannelMappingSnapshot struct {
@@ -2161,12 +2169,38 @@ func (h *OpenAIGatewayHandler) acquireResponsesUserSlot(
 	streamStarted *bool,
 	reqLog *zap.Logger,
 ) (func(), bool) {
+	return h.acquireResponsesUserSlotWithReleaseMode(c, userID, userConcurrency, reqStream, streamStarted, reqLog, false)
+}
+
+func (h *OpenAIGatewayHandler) acquireResponsesUserSlotDetached(
+	c *gin.Context,
+	userID int64,
+	userConcurrency int,
+	reqStream bool,
+	streamStarted *bool,
+	reqLog *zap.Logger,
+) (func(), bool) {
+	return h.acquireResponsesUserSlotWithReleaseMode(c, userID, userConcurrency, reqStream, streamStarted, reqLog, true)
+}
+
+func (h *OpenAIGatewayHandler) acquireResponsesUserSlotWithReleaseMode(
+	c *gin.Context,
+	userID int64,
+	userConcurrency int,
+	reqStream bool,
+	streamStarted *bool,
+	reqLog *zap.Logger,
+	detachRelease bool,
+) (func(), bool) {
 	ctx := c.Request.Context()
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, userID, userConcurrency, reqStream, streamStarted)
 	if err != nil {
 		reqLog.Warn("openai.user_slot_acquire_failed", zap.Error(err))
 		h.handleConcurrencyError(c, err, "user", *streamStarted)
 		return nil, false
+	}
+	if detachRelease {
+		return wrapReleaseOnce(userReleaseFunc), true
 	}
 	return wrapReleaseOnDone(ctx, userReleaseFunc), true
 }
@@ -2347,6 +2381,18 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 	return h.acquireOpenAIAccountSlot(c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, nil)
 }
 
+func (h *OpenAIGatewayHandler) acquireResponsesAccountSlotDetached(
+	c *gin.Context,
+	groupID *int64,
+	sessionHash string,
+	selection *service.AccountSelectionResult,
+	reqStream bool,
+	streamStarted *bool,
+	reqLog *zap.Logger,
+) (func(), openAISlotAcquireResult) {
+	return h.acquireOpenAIAccountSlotInternal(c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, nil, true)
+}
+
 type openAISlotErrorWriter func(status int, errType, code, message string)
 
 // acquireOpenAIAccountSlot centralizes scheduler selection admission. The
@@ -2362,6 +2408,26 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	reqLog *zap.Logger,
 	writeError openAISlotErrorWriter,
 ) (func(), openAISlotAcquireResult) {
+	return h.acquireOpenAIAccountSlotInternal(c, groupID, sessionHash, selection, reqStream, streamStarted, reqLog, writeError, false)
+}
+
+func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlotInternal(
+	c *gin.Context,
+	groupID *int64,
+	sessionHash string,
+	selection *service.AccountSelectionResult,
+	reqStream bool,
+	streamStarted *bool,
+	reqLog *zap.Logger,
+	writeError openAISlotErrorWriter,
+	detachRelease bool,
+) (func(), openAISlotAcquireResult) {
+	wrapSlot := func(ctx context.Context, fn func()) func() {
+		if detachRelease {
+			return wrapReleaseOnce(fn)
+		}
+		return wrapReleaseOnDone(ctx, fn)
+	}
 	if writeError == nil {
 		writeError = func(status int, errType, code, message string) {
 			h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, *streamStarted, false)
@@ -2395,7 +2461,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 			}
 		}
-		return wrapReleaseOnDone(ctx, selection.ReleaseFunc), openAISlotAcquireOK
+		return wrapSlot(ctx, selection.ReleaseFunc), openAISlotAcquireOK
 	}
 	if selection.WaitPlan == nil {
 		markOpsRoutingCapacityLimited(c)
@@ -2430,7 +2496,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 		if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 			reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 		}
-		return wrapReleaseOnDone(ctx, fastReleaseFunc), openAISlotAcquireOK
+		return wrapSlot(ctx, fastReleaseFunc), openAISlotAcquireOK
 	}
 
 	canWait, waitErr := h.concurrencyHelper.IncrementAccountWaitCount(ctx, account.ID, selection.WaitPlan.MaxWaiting)
@@ -2486,7 +2552,7 @@ func (h *OpenAIGatewayHandler) acquireOpenAIAccountSlot(
 	if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 		reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 	}
-	return wrapReleaseOnDone(ctx, accountReleaseFunc), openAISlotAcquireOK
+	return wrapSlot(ctx, accountReleaseFunc), openAISlotAcquireOK
 }
 
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
@@ -2502,6 +2568,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if !ok {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform != "" {
+		switch apiKey.Group.Platform {
+		case service.PlatformOpenAI, service.PlatformGrok, service.PlatformComposite:
+		default:
+			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+			h.errorResponse(c, http.StatusNotFound, "not_found_error", "Responses WebSocket API is not supported for this platform")
+			return
+		}
 	}
 	subject, ok := middleware2.GetAuthSubjectFromContext(c)
 	if !ok {
@@ -3586,7 +3661,10 @@ func (h *OpenAIGatewayHandler) submitMandatoryUsageRecordTask(parent context.Con
 	if task == nil {
 		return
 	}
-	task, _ = wrapUsageRecordTaskContext(parent, task)
+	task, abandon := wrapUsageRecordTaskContext(parent, task)
+	if collectAsyncImageUsageTask(parent, task, abandon) {
+		return
+	}
 	if h.usageRecordWorkerPool != nil {
 		if mode := h.usageRecordWorkerPool.Submit(task); !mode.Dropped() {
 			return

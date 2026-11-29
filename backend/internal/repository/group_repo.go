@@ -172,6 +172,9 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 	if groupIn.I18n != nil {
 		builder = builder.SetI18n(groupIn.I18n)
 	}
+	if normalized := service.NormalizeGroupModelRateMultipliers(groupIn.ModelRateMultipliers); normalized != nil {
+		builder = builder.SetModelRateMultipliers(normalized)
+	}
 
 	created, err := builder.Save(ctx)
 	if err != nil {
@@ -344,7 +347,12 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetProfitMinMargin(groupIn.ProfitMinMargin).
 		SetProfitSafetyBuffer(groupIn.ProfitSafetyBuffer)
 
-	// 显式处理可空字段：nil 需要 clear，非 nil 需要 set。
+	// 显式处理可空字段：nil 或归一化后为空表均执行 clear，避免写入 'null'::jsonb。
+	if normalized := service.NormalizeGroupModelRateMultipliers(groupIn.ModelRateMultipliers); normalized != nil {
+		builder = builder.SetModelRateMultipliers(normalized)
+	} else {
+		builder = builder.ClearModelRateMultipliers()
+	}
 	if groupIn.DailyLimitUSD != nil {
 		builder = builder.SetDailyLimitUsd(*groupIn.DailyLimitUSD)
 	} else {
@@ -484,7 +492,15 @@ func (r *groupRepository) ListBindableWithFilters(ctx context.Context, params pa
 func (r *groupRepository) listWithFiltersQuery(ctx context.Context, q *dbent.GroupQuery, params pagination.PaginationParams, platform, status, search string, isExclusive *bool) ([]service.Group, *pagination.PaginationResult, error) {
 
 	if platform != "" {
-		q = q.Where(group.PlatformEQ(platform))
+		if catPlatforms, isCat := service.AdminCategoryPlatformFilter(platform, true); isCat {
+			if len(catPlatforms) == 0 {
+				q = q.Where(group.PlatformEQ("__empty_category__"))
+			} else {
+				q = q.Where(group.PlatformIn(catPlatforms...))
+			}
+		} else {
+			q = q.Where(group.PlatformEQ(platform))
+		}
 	}
 	if status != "" {
 		q = q.Where(group.StatusEQ(status))

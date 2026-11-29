@@ -570,6 +570,13 @@ export function getPresetMappingsByPlatform(platform: string) {
   if (platform === 'grok' || platform === 'xai') return grokPresetMappings
   if (platform === 'antigravity') return antigravityPresetMappings
   if (platform === 'bedrock') return bedrockPresetMappings
+  if (platform === 'seedream') {
+    return [
+      { label: 'Seedream 5.5', from: 'doubao-seedream-5-5-261028', to: 'doubao-seedream-5-5-261028', color: 'bg-fuchsia-100 text-fuchsia-700 hover:bg-fuchsia-200 dark:bg-fuchsia-900/30 dark:text-fuchsia-400' },
+      { label: 'Seedream 5.0 Flash', from: 'doubao-seedream-5-0-flash-260915', to: 'doubao-seedream-5-0-flash-260915', color: 'bg-pink-100 text-pink-700 hover:bg-pink-200 dark:bg-pink-900/30 dark:text-pink-400' },
+      { label: 'Seedream 5.0 Pro', from: 'doubao-seedream-5-0-pro-260628', to: 'doubao-seedream-5-0-pro-260628', color: 'bg-purple-100 text-purple-700 hover:bg-purple-200 dark:bg-purple-900/30 dark:text-purple-400' }
+    ]
+  }
   return anthropicPresetMappings
 }
 

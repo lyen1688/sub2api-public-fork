@@ -98,6 +98,8 @@ func RegisterGatewayRoutes(
 			h.OpenAIGateway.Images(c)
 		case service.PlatformGrok:
 			h.OpenAIGateway.GrokImages(c)
+		case service.PlatformSeedream:
+			h.OpenAIGateway.SeedreamImages(c)
 		default:
 			service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
 			c.JSON(http.StatusNotFound, gin.H{
@@ -395,6 +397,23 @@ func RegisterGatewayRoutes(
 		rootRoute(http.MethodPost, prefix+"/contents/generations/tasks", bodyLimit, h.OpenAIGateway.SeedanceTasks)
 		rootRoute(http.MethodGet, prefix+"/contents/generations/tasks/:task_id", bodyLimit, h.OpenAIGateway.SeedanceTasks)
 		rootRoute(http.MethodDelete, prefix+"/contents/generations/tasks/:task_id", bodyLimit, h.OpenAIGateway.SeedanceTasks)
+	}
+	// 火山方舟 Seedream 原生图像创作入口（严格隔离非 Seedream 分组 Key，防止 openai/grok/gemini 跨协议串流）。
+	seedreamNativeImagesHandler := func(c *gin.Context) {
+		if getGroupPlatform(c) == service.PlatformSeedream {
+			h.OpenAIGateway.SeedreamImages(c)
+			return
+		}
+		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": gin.H{
+				"type":    "not_found_error",
+				"message": "Volces native images API is only supported for seedream groups",
+			},
+		})
+	}
+	for _, prefix := range []string{"/api/v3", "/v3"} {
+		rootRoute(http.MethodPost, prefix+"/images/generations", bodyLimit, seedreamNativeImagesHandler)
 	}
 	rootRoute(http.MethodPost, "/responses", bodyLimit, responsesHandler)
 	rootRoute(http.MethodPost, "/responses/*subpath", bodyLimit, guardResponsesSubpath(responsesHandler))

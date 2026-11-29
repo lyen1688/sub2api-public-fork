@@ -24,9 +24,11 @@ const (
 )
 
 var (
-	ErrImageTaskNotFound    = infraerrors.New(http.StatusNotFound, "IMAGE_TASK_NOT_FOUND", "image task not found")
-	ErrImageTaskForbidden   = infraerrors.New(http.StatusForbidden, "IMAGE_TASK_FORBIDDEN", "image task does not belong to this API key")
-	ErrImageTaskUnavailable = infraerrors.New(http.StatusServiceUnavailable, "IMAGE_TASK_UNAVAILABLE", "image task storage is unavailable")
+	ErrImageTaskNotFound            = infraerrors.New(http.StatusNotFound, "IMAGE_TASK_NOT_FOUND", "image task not found")
+	ErrImageTaskForbidden           = infraerrors.New(http.StatusForbidden, "IMAGE_TASK_FORBIDDEN", "image task does not belong to this API key")
+	ErrImageTaskUnavailable         = infraerrors.New(http.StatusServiceUnavailable, "IMAGE_TASK_UNAVAILABLE", "image task storage is unavailable")
+	ErrImageTaskEstimateUnavailable = infraerrors.New(http.StatusServiceUnavailable, "IMAGE_TASK_ESTIMATE_UNAVAILABLE", "image task billing estimate is unavailable")
+	ErrImageTaskInsufficientBalance = infraerrors.New(http.StatusPaymentRequired, "INSUFFICIENT_BALANCE", "insufficient balance for async image task")
 )
 
 // ImageTaskRecord is the private Redis representation of an asynchronous image
@@ -188,19 +190,39 @@ func (s *ImageTaskService) Get(ctx context.Context, owner ImageTaskOwner, id str
 }
 
 func (s *ImageTaskService) Complete(ctx context.Context, id string, statusCode int, result json.RawMessage) error {
+	_, _, _, err := s.CompleteWithOutcome(ctx, id, statusCode, result)
+	return err
+}
+
+// CompleteWithOutcome 在单次调用内明确返回最终落盘的任务终态与改写后的结果 JSON，
+// 避免外层在对象存储转存失败后依赖易受网络抖动影响的二次 Redis Get 判断是否扣费。
+func (s *ImageTaskService) CompleteWithOutcome(ctx context.Context, id string, statusCode int, result json.RawMessage) (string, json.RawMessage, string, error) {
 	if !json.Valid(result) {
-		return s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "upstream returned a non-JSON image response"))
+		msg := "upstream returned a non-JSON image response"
+		err := s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", msg))
+		return ImageTaskStatusFailed, nil, msg, err
 	}
-	if uploader, _ := s.current(); uploader != nil {
+	uploader, enabled := s.current()
+	if s.resolve != nil && (!enabled || uploader == nil) {
+		// 动态设置可能在任务执行期间被关闭或失效。此时绝不能把可能包含
+		// 大体积 base64 的原始响应写入 Redis，直接将任务标记失败。
+		msg := "object storage is unavailable"
+		err := s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", msg))
+		return ImageTaskStatusFailed, nil, msg, err
+	}
+	if uploader != nil {
 		rewritten, err := uploader.Rewrite(ctx, id, result)
 		if err != nil {
 			// 转存失败不回退存 base64，避免大 blob 撑爆 Redis：直接把任务标记为失败。
 			logger.L().Error("image_task.offload_failed", zap.String("task_id", id), zap.Error(err))
-			return s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", "failed to store generated image to object storage"))
+			msg := "failed to store generated image to object storage"
+			failErr := s.Fail(ctx, id, http.StatusBadGateway, imageTaskErrorJSON("api_error", msg))
+			return ImageTaskStatusFailed, nil, msg, failErr
 		}
 		result = rewritten
 	}
-	return s.finish(ctx, id, ImageTaskStatusCompleted, statusCode, result, nil)
+	err := s.finish(ctx, id, ImageTaskStatusCompleted, statusCode, result, nil)
+	return ImageTaskStatusCompleted, result, "", err
 }
 
 func (s *ImageTaskService) Fail(ctx context.Context, id string, statusCode int, taskErr json.RawMessage) error {

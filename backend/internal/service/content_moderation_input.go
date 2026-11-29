@@ -361,7 +361,8 @@ func addModerationImage(images *[]string, image string) {
 	if image == "" {
 		return
 	}
-	if strings.HasPrefix(image, "data:") || strings.HasPrefix(image, "http://") || strings.HasPrefix(image, "https://") {
+	lower := strings.ToLower(image)
+	if strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 		*images = append(*images, image)
 	}
 }

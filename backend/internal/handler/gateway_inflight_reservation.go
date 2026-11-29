@@ -74,6 +74,11 @@ func reserveInflightBalanceCtx(
 	if billing == nil || estimator == nil || apiKey == nil || apiKey.User == nil || !billing.InflightReservationEnabled() {
 		return ctx, inflightNoop, nil
 	}
+	// 上游入口（如异步生图 Submit）已在 context 上登记共享在途预留时直接复用，
+	// 避免后台执行重复扣占在途额度或因估算差异误杀已返回 202 的任务。
+	if service.InflightReservationFromContext(ctx) != nil {
+		return ctx, inflightNoop, nil
+	}
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {
 		return ctx, inflightNoop, nil
 	}
@@ -102,7 +107,13 @@ func grokMediaInflightEstimate(endpoint service.GrokMediaEndpoint, model string,
 	}
 	switch endpoint {
 	case service.GrokMediaEndpointImagesGenerations, service.GrokMediaEndpointImagesEdits:
-		return service.InflightEstimateRequest{Model: model, BodyBytes: len(body), Kind: service.InflightEstimateImage, Units: info.N}
+		sizeTier := ""
+		if info.ImageResolution != "" {
+			sizeTier = info.SizeTier
+		} else if _, ok := service.ClassifyImageBillingTier(info.Size); ok {
+			sizeTier = info.SizeTier
+		}
+		return service.InflightEstimateRequest{Model: model, BodyBytes: len(body), Kind: service.InflightEstimateImage, Units: info.N, SizeTier: sizeTier, InputImageCount: info.InputImageCount()}
 	default:
 		return service.InflightEstimateRequest{
 			Model:                model,

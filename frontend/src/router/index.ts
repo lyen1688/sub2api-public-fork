@@ -241,6 +241,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/creations',
+    name: 'Creations',
+    component: () => import('@/views/custom/CreationHistoryView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Creations',
+      titleKey: 'mediaCreations.title',
+      descriptionKey: 'mediaCreations.description'
+    }
+  },
+  {
     path: '/redeem',
     name: 'Redeem',
     component: () => import('@/views/user/RedeemView.vue'),

@@ -258,7 +258,9 @@
                     ? 'sk-...'
                     : account.platform === 'grok'
                       ? 'xai-...'
-                      : 'sk-ant-...'
+                      : account.platform === 'seedream'
+                        ? 'ark-...'
+                        : 'sk-ant-...'
             "
           />
           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
@@ -4517,6 +4519,7 @@ const defaultBaseUrl = computed(() => {
   if (props.account && isMultiProtocolApiKeyPlatform(props.account.platform)) {
     return defaultCNBaseUrl(props.account.platform, currentOpenCodeOrCNMode(), editApiProtocol.value)
   }
+  if (props.account?.platform === 'seedream') return 'https://ark.cn-beijing.volces.com/api/v3'
   return 'https://api.anthropic.com'
 })
 
@@ -4990,6 +4993,8 @@ const syncFormFromAccount = (newAccount: Account | null) => {
               ? 'https://api.typesafe.ai'
             : isMultiProtocolApiKeyPlatform(newAccount.platform)
               ? defaultCNBaseUrl(newAccount.platform, currentOpenCodeOrCNMode(), editApiProtocol.value)
+              : newAccount.platform === 'seedream'
+                ? 'https://ark.cn-beijing.volces.com/api/v3'
               : 'https://api.anthropic.com'
     editBaseUrl.value = isCNApiKeyAccount.value && editApiProtocol.value === 'adaptive'
       ? editAdaptiveBaseUrls.value.chat_completions

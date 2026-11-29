@@ -7,6 +7,26 @@
         >
           <!-- Left: fuzzy search + filters (can wrap to multiple lines) -->
           <div class="flex flex-1 flex-wrap items-center gap-3">
+            <div class="inline-flex rounded-lg bg-gray-100 p-0.5 text-xs dark:bg-dark-700" data-testid="group-category-tabs">
+              <button
+                v-for="tab in groupCategoryTabs"
+                :key="tab.value"
+                type="button"
+                class="rounded-md px-2.5 py-1.5 font-medium transition-colors"
+                :class="selectedGroupCategory === tab.value
+                  ? 'bg-white text-primary-600 shadow-sm dark:bg-dark-600 dark:text-primary-400'
+                  : 'text-gray-600 hover:text-gray-900 dark:text-gray-400 dark:hover:text-gray-200'"
+                @click="selectGroupCategory(tab.value)"
+              >
+                {{ tab.label }}
+              </button>
+            </div>
+            <span
+              v-if="selectedGroupCategory === 'video'"
+              class="rounded-md border border-dashed border-gray-300 px-2.5 py-1 text-xs text-gray-500 dark:border-dark-600 dark:text-gray-400"
+            >
+              {{ t('mediaAdmin.categories.videoReservedHint') }}
+            </span>
             <div class="relative w-full sm:w-64">
               <Icon
                 name="search"
@@ -22,10 +42,11 @@
               />
             </div>
             <Select
-              v-model="filters.platform"
+              :model-value="displayGroupPlatformFilter"
               :options="platformFilterOptions"
               :placeholder="t('admin.groups.allPlatforms')"
               class="w-44"
+              @update:model-value="handleGroupPlatformSelect"
               @change="loadGroups"
             />
             <Select
@@ -261,9 +282,11 @@
             </div>
           </template>
 
-          <template #cell-rate_multiplier="{ value }">
-            <span class="text-sm text-gray-700 dark:text-gray-300"
-              >{{ value }}x</span
+          <template #cell-rate_multiplier="{ value, row }">
+            <span
+              class="text-sm text-gray-700 dark:text-gray-300"
+              :title="buildGroupRateTooltip(effectiveGroupRateForDisplay(row, value), row.model_rate_multipliers, t('mediaAdmin.defaultRateLabel')) || undefined"
+              >{{ formatGroupRateLabel(effectiveGroupRateForDisplay(row, value), row.model_rate_multipliers) }}</span
             >
           </template>
 
@@ -614,6 +637,12 @@
           />
           <p class="input-hint">{{ t("admin.groups.rateMultiplierHint") }}</p>
         </div>
+        <GroupModelRateMultipliersEditor
+          ref="createModelRatesEditorRef"
+          v-model="createForm.model_rate_multipliers"
+          :default-rate="effectiveGroupRateForForm(createForm)"
+          :platform="createForm.platform"
+        />
         <div>
           <label class="input-label">{{ t("admin.groups.form.rpmLimit") }}</label>
           <input
@@ -2208,6 +2237,12 @@
             data-tour="group-form-multiplier"
           />
         </div>
+        <GroupModelRateMultipliersEditor
+          ref="editModelRatesEditorRef"
+          v-model="editForm.model_rate_multipliers"
+          :default-rate="effectiveGroupRateForForm(editForm)"
+          :platform="editForm.platform"
+        />
         <div>
           <label class="input-label">{{ t("admin.groups.form.rpmLimit") }}</label>
           <input
@@ -4199,6 +4234,10 @@ import {
   CONCRETE_PLATFORM_OPTIONS,
   GROUP_PLATFORM_OPTIONS,
 } from "@/constants/platforms";
+import {
+  platformCategoryOf,
+  type PlatformCategory,
+} from "@/constants/platformCatalog";
 import type { Column } from "@/components/common/types";
 import AppLayout from "@/components/layout/AppLayout.vue";
 import TablePageLayout from "@/components/layout/TablePageLayout.vue";
@@ -4219,6 +4258,8 @@ import GroupRPMOverridesModal from "@/components/admin/group/GroupRPMOverridesMo
 import GroupCapacityBadge from "@/components/common/GroupCapacityBadge.vue";
 import ReasoningEffortPolicyFields from "@/components/admin/group/ReasoningEffortPolicyFields.vue";
 import CodexManifestAccountsField from "@/components/admin/group/CodexManifestAccountsField.vue";
+import GroupModelRateMultipliersEditor from "@/components/custom/GroupModelRateMultipliersEditor.vue";
+import { buildGroupRateTooltip, formatGroupRateLabel } from "@/utils/customGroupRateDisplay";
 import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
@@ -4229,6 +4270,7 @@ import {
   mTokToPerToken,
   perTokenToMTok,
   toNullableNumber,
+  validateIntervals,
   validateReasoningEffortMultipliers,
 } from "@/components/admin/channel/types";
 import type { ChannelModelPricing } from "@/api/admin/channels";
@@ -4310,6 +4352,8 @@ const emptyGroupPricing = (): PricingFormEntry => ({
   image_input_price: null,
   image_output_price: null,
   per_request_price: null,
+  per_input_image_price: null,
+  free_input_image_count: null,
   intervals: [],
   time_pricing: createDefaultTimePricingForm(),
 });
@@ -4335,6 +4379,8 @@ const groupPricingFromAPI = (
     image_input_price: perTokenToMTok(entry.image_input_price),
     image_output_price: perTokenToMTok(entry.image_output_price),
     per_request_price: entry.per_request_price,
+    per_input_image_price: entry.per_input_image_price ?? null,
+    free_input_image_count: entry.free_input_image_count ?? null,
     intervals: apiIntervalsToForm(entry.intervals || []),
     time_pricing: createDefaultTimePricingForm(),
   }));
@@ -4361,6 +4407,11 @@ const groupPricingToAPI = (
       image_input_price: mTokToPerToken(entry.image_input_price),
       image_output_price: mTokToPerToken(entry.image_output_price),
       per_request_price: toNullableNumber(entry.per_request_price),
+      per_input_image_price: toNullableNumber(entry.per_input_image_price ?? null),
+      free_input_image_count:
+        entry.free_input_image_count != null && entry.free_input_image_count !== ""
+          ? Math.max(0, Math.floor(Number(entry.free_input_image_count)))
+          : null,
       intervals:
         entry.billing_mode === "token"
           ? []
@@ -4537,10 +4588,45 @@ const platformOptions = computed(() =>
   ),
 );
 
-const platformFilterOptions = computed(() => [
-  { value: "", label: t("admin.groups.allPlatforms") },
-  ...GROUP_PLATFORM_OPTIONS,
+const selectedGroupCategory = ref<"all" | PlatformCategory>("all");
+const groupCategoryTabs = computed<Array<{ value: "all" | PlatformCategory; label: string }>>(() => [
+  { value: "all", label: t("mediaAdmin.categories.all") },
+  { value: "text", label: t("mediaAdmin.categories.text") },
+  { value: "image", label: t("mediaAdmin.categories.image") },
+  { value: "video", label: t("mediaAdmin.categories.video") },
 ]);
+
+const createModelRatesEditorRef = ref<InstanceType<typeof GroupModelRateMultipliersEditor> | null>(null);
+const editModelRatesEditorRef = ref<InstanceType<typeof GroupModelRateMultipliersEditor> | null>(null);
+
+const effectiveGroupRateForForm = (form: { platform: string; rate_multiplier: number; image_rate_independent?: boolean; image_rate_multiplier?: number | string }) => {
+  if (form.image_rate_independent && platformCategoryOf(form.platform) === "image") {
+    const num = Number(form.image_rate_multiplier);
+    if (Number.isFinite(num) && num >= 0) return num;
+  }
+  return form.rate_multiplier;
+};
+
+const effectiveGroupRateForDisplay = (row: AdminGroup, fallbackValue: number) => {
+  if (row.image_rate_independent && platformCategoryOf(row.platform) === "image" && typeof row.image_rate_multiplier === "number") {
+    return row.image_rate_multiplier;
+  }
+  return fallbackValue;
+};
+
+const platformFilterOptions = computed(() => {
+  if (selectedGroupCategory.value === "all") {
+    return [{ value: "", label: t("admin.groups.allPlatforms") }, ...GROUP_PLATFORM_OPTIONS];
+  }
+  return [
+    { value: "", label: t("admin.groups.allPlatforms") },
+    ...GROUP_PLATFORM_OPTIONS.filter((opt) =>
+      opt.value === "composite"
+        ? selectedGroupCategory.value === "text"
+        : platformCategoryOf(opt.value) === selectedGroupCategory.value,
+    ),
+  ];
+});
 
 const compositeRoutePlatformOptions = computed(() => [
   ...CONCRETE_PLATFORM_OPTIONS,
@@ -4727,6 +4813,60 @@ const filters = reactive({
   status: "",
   is_exclusive: "",
 });
+
+const displayGroupPlatformFilter = computed(() => {
+  const raw = String(filters.platform || "");
+  return raw.startsWith("__category_:") ? "" : raw;
+});
+
+watch(
+  () => filters.platform,
+  (raw) => {
+    const p = String(raw || "");
+    if (!p) {
+      selectedGroupCategory.value = "all";
+      return;
+    }
+    if (p.startsWith("__category_:")) {
+      selectedGroupCategory.value = p.slice("__category_:".length) as PlatformCategory;
+      return;
+    }
+    selectedGroupCategory.value = p === "composite" ? "text" : platformCategoryOf(p);
+  },
+);
+
+const handleGroupPlatformSelect = (val: string | number | boolean | null) => {
+  const nextVal = String(val ?? "");
+  if (!nextVal && selectedGroupCategory.value !== "all") {
+    const matching = GROUP_PLATFORM_OPTIONS.filter((opt) =>
+      opt.value === "composite"
+        ? selectedGroupCategory.value === "text"
+        : platformCategoryOf(opt.value) === selectedGroupCategory.value,
+    );
+    filters.platform = matching.length === 1 ? matching[0].value : `__category_:${selectedGroupCategory.value}`;
+    return;
+  }
+  filters.platform = nextVal;
+};
+
+const selectGroupCategory = (cat: "all" | PlatformCategory) => {
+  selectedGroupCategory.value = cat;
+  if (cat === "all") {
+    if (filters.platform) {
+      filters.platform = "";
+      loadGroups();
+    }
+    return;
+  }
+  const matching = GROUP_PLATFORM_OPTIONS.filter((opt) =>
+    opt.value === "composite" ? cat === "text" : platformCategoryOf(opt.value) === cat,
+  );
+  const targetPlatform = matching.length === 1 ? matching[0].value : `__category_:${cat}`;
+  if (filters.platform !== targetPlatform) {
+    filters.platform = targetPlatform;
+    loadGroups();
+  }
+};
 const pagination = reactive({
   page: 1,
   page_size: getPersistedPageSize(),
@@ -4891,6 +5031,7 @@ const createForm = reactive({
   video_price_720p: null as number | null,
   video_price_1080p: null as number | null,
   video_model_prices: createVideoModelPricesForm(),
+  model_rate_multipliers: {} as Record<string, number>,
   // Codex 网页搜索按次计费（仅 openai 平台使用）；null = 使用默认价 0.01
   web_search_price_per_call: null as number | null,
   search_price_per_1k: null as number | null,
@@ -5259,6 +5400,7 @@ const editForm = reactive({
   video_price_720p: null as number | null,
   video_price_1080p: null as number | null,
   video_model_prices: createVideoModelPricesForm(),
+  model_rate_multipliers: {} as Record<string, number>,
   // Codex 网页搜索按次计费（仅 openai 平台使用）；null = 使用默认价 0.01
   web_search_price_per_call: null as number | null,
   search_price_per_1k: null as number | null,
@@ -5729,6 +5871,7 @@ const closeCreateModal = () => {
   createForm.video_price_720p = null;
   createForm.video_price_1080p = null;
   createForm.video_model_prices = createVideoModelPricesForm();
+  createForm.model_rate_multipliers = {};
   createForm.long_context_pricing_enabled = true;
   createForm.force_openai_fast = false;
   createForm.force_openai_ultrafast = false;
@@ -5814,6 +5957,13 @@ const validateGroupReasoningMultipliers = (pricing: PricingFormEntry[]): boolean
       appStore.showError(`${entry.models.join(", ") || t("admin.channels.form.unnamed")}: ${error}`);
       return false;
     }
+    if (entry.intervals && entry.intervals.length > 0) {
+      const intervalErr = validateIntervals(entry.intervals, entry.billing_mode, t);
+      if (intervalErr) {
+        appStore.showError(`${entry.models.join(", ") || t("admin.channels.form.unnamed")}: ${intervalErr}`);
+        return false;
+      }
+    }
   }
   return true;
 };
@@ -5821,6 +5971,11 @@ const validateGroupReasoningMultipliers = (pricing: PricingFormEntry[]): boolean
 const handleCreateGroup = async () => {
   if (!createForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
+    return;
+  }
+  const createModelRateErr = createModelRatesEditorRef.value?.validate();
+  if (createModelRateErr) {
+    appStore.showError(createModelRateErr);
     return;
   }
   if (
@@ -6034,6 +6189,9 @@ const handleEdit = async (group: AdminGroup) => {
   editForm.video_model_prices = createVideoModelPricesForm(
     group.video_model_prices,
   );
+  editForm.model_rate_multipliers = group.model_rate_multipliers
+    ? { ...group.model_rate_multipliers }
+    : {};
   editForm.web_search_price_per_call = group.web_search_price_per_call ?? null;
   editForm.search_price_per_1k = group.search_price_per_1k ?? null;
   editForm.audio_realtime_price_per_min = group.audio_realtime_price_per_min ?? null;
@@ -6145,6 +6303,7 @@ const closeEditModal = () => {
   editForm.video_price_720p = null;
   editForm.video_price_1080p = null;
   editForm.video_model_prices = createVideoModelPricesForm();
+  editForm.model_rate_multipliers = {};
   editForm.long_context_pricing_enabled = true;
   editForm.force_openai_fast = false;
   editForm.force_openai_ultrafast = false;
@@ -6167,6 +6326,11 @@ const handleUpdateGroup = async () => {
   if (!editingGroup.value) return;
   if (!editForm.name.trim()) {
     appStore.showError(t("admin.groups.nameRequired"));
+    return;
+  }
+  const editModelRateErr = editModelRatesEditorRef.value?.validate();
+  if (editModelRateErr) {
+    appStore.showError(editModelRateErr);
     return;
   }
   if (
@@ -6232,6 +6396,7 @@ const handleUpdateGroup = async () => {
       video_model_prices: serializeVideoModelPrices(
         editForm.video_model_prices,
       ),
+      model_rate_multipliers: { ...editForm.model_rate_multipliers },
       fallback_group_id:
         editForm.fallback_group_id === null ? 0 : editForm.fallback_group_id,
       fallback_group_id_on_invalid_request:

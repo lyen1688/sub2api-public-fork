@@ -25,6 +25,8 @@ interface ImageBillingRow {
   image_count: number
   billing_mode?: string | null
   total_cost: number
+  image_input_cost?: number
+  image_output_cost?: number
 }
 
 export function isImageUsage(row: Pick<ImageBillingRow, 'image_count' | 'billing_mode'> | null | undefined): boolean {
@@ -42,9 +44,15 @@ export function getDisplayBillingMode(row: Pick<ImageBillingRow, 'billing_mode' 
   return row?.billing_mode
 }
 
-export function imageUnitPrice(row: Pick<ImageBillingRow, 'image_count' | 'total_cost'> | null): number {
+export function imageUnitPrice(row: Pick<ImageBillingRow, 'image_count' | 'total_cost' | 'image_input_cost' | 'image_output_cost'> | null): number {
   if (!row || row.image_count <= 0) return 0
+  const inputCost = row.image_input_cost ?? 0
+  const outputCost = row.image_output_cost ?? 0
   const total = row.total_cost ?? 0
-  const price = total / row.image_count
+  // 两段式图片计费（同时存在输入参考图费与输出生图费）时，单张产出价格按输出图片费用除以产出张数计算，避免混入参考图费。
+  const basis = inputCost > 0 && outputCost > 0 && Math.abs(inputCost + outputCost - total) < 1e-9
+    ? outputCost
+    : total
+  const price = basis / row.image_count
   return Number.isFinite(price) ? price : 0
 }

@@ -410,10 +410,12 @@ func hasExtendedNameParam(disposition string) bool {
 
 // isRepeatableMultipartField 报告表单字段是否按列表语义合法重复：以 [] 结尾的
 // 数组字段（如 timestamp_granularities[]）、多图输入（image、image[...]、
-// Grok 媒体的 image_url）。其余文本字段（model、n、size、quality、duration 等
+// Grok/Seedream 媒体的 image_url、image_urls）。其余文本字段（model、n、size、quality、duration 等
 // 计费/策略标量）出现多次即为歧义。
 func isRepeatableMultipartField(name string) bool {
-	return strings.HasSuffix(name, "[]") || name == "image" || name == "image_url" || strings.HasPrefix(name, "image[")
+	return strings.HasSuffix(name, "[]") ||
+		name == "image" || name == "images" || name == "image_url" || name == "image_urls" ||
+		strings.HasPrefix(name, "image[") || strings.HasPrefix(name, "images[") || strings.HasPrefix(name, "image_urls[")
 }
 
 // multipartConflictingField 检查 multipart 表单：同名标量字段出现多次（文件与

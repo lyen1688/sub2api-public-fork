@@ -193,6 +193,13 @@ func (r *OpenAIImagesRequest) IsEdits() bool {
 	return r != nil && r.Endpoint == openAIImagesEditsEndpoint
 }
 
+func (r *OpenAIImagesRequest) InputImageCount() int {
+	if r == nil {
+		return 0
+	}
+	return len(r.InputImageURLs) + len(r.Uploads)
+}
+
 func (r *OpenAIImagesRequest) StickySessionSeed() string {
 	if r == nil {
 		return ""
@@ -842,6 +849,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 					FirstTokenMs:     ttft,
 					ImageEndpoint:    true,
 					ImageCount:       streamCount,
+					ImageInputCount:  parsed.InputImageCount(),
 					ImageSize:        parsed.SizeTier,
 					ImageInputSize:   parsed.Size,
 					ImageOutputSizes: streamSizes,
@@ -865,6 +873,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			FirstTokenMs:     firstTokenMs,
 			ImageEndpoint:    true,
 			ImageCount:       imageCount,
+			ImageInputCount:  parsed.InputImageCount(),
 			ImageSize:        parsed.SizeTier,
 			ImageInputSize:   parsed.Size,
 			ImageOutputSizes: imageOutputSizes,
@@ -888,6 +897,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			FirstTokenMs:     firstTokenMs,
 			ImageEndpoint:    true,
 			ImageCount:       imageCount,
+			ImageInputCount:  parsed.InputImageCount(),
 			ImageSize:        parsed.SizeTier,
 			ImageInputSize:   parsed.Size,
 			ImageOutputSizes: nonStreamSizes,

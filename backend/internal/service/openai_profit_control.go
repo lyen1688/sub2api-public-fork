@@ -63,6 +63,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,7 +123,22 @@ type openAIProfitControlGate struct {
 	// platform 是利润配置所在分组的平台，用于按平台观测门是否真实生效。
 	platform string
 	// threshold = D(pricingAt) × (1 − margin − buffer)，账号倍率必须 <= 它。
-	threshold float64
+	threshold            float64
+	model                string
+	groupRate            float64
+	peakRate             float64
+	baseGroupRate        float64
+	basePeakRate         float64
+	hasBaseRates         bool
+	marginFactor         float64
+	billingGroupID       int64
+	billingGroup         *Group
+	minModelRateOverride float64
+	billingModelSource   string
+	originalModel        string
+	routingModel         string
+	channelMapped        bool
+	unpricedFallback     bool
 	// pricingAt 是本请求的统一定价时刻（D 侧）。
 	pricingAt time.Time
 }
@@ -155,18 +171,28 @@ func (s *OpenAIGatewayService) WithOpenAITurnPricingContext(ctx context.Context,
 	if _, suppressed := ctx.Value(openAIProfitControlSuppressCtxKey{}).(struct{}); suppressed {
 		return ctx, pricingAt
 	}
-	if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil {
+	existing, _ := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate)
+	if existing != nil {
 		gid := existing.groupID
 		groupID = &gid
 	}
-	gate := s.resolveOpenAIProfitControlGate(ctx, groupID)
+	model := ""
+	if existing != nil {
+		model = existing.model
+	}
+	gate := s.resolveOpenAIProfitControlGateForModel(ctx, groupID, model)
 	if gate == nil {
 		// 分组已关门（或配置读取失败 fail-open）：清除旧 turn 的门，后续 turn
 		// 按无门放行，与 HTTP 路径的开关语义一致。
-		if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil {
+		if existing != nil {
 			return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, (*openAIProfitControlGate)(nil)), pricingAt
 		}
 		return ctx, pricingAt
+	}
+	if existing != nil {
+		turnCtx := context.WithValue(ctx, openAIProfitControlGateCtxKey{}, gate)
+		turnCtx = withProfitControlChannelMappingProtection(turnCtx, existing.billingModelSource, existing.originalModel, existing.routingModel, existing.channelMapped, s.resolver, s.channelService, nil)
+		gate, _ = turnCtx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate)
 	}
 	openAIProfitControlObserverInstance.recordInstall(gate.groupID, gate.platform, gate.threshold)
 	return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, gate), pricingAt
@@ -192,15 +218,19 @@ func OpenAIPricingAtFromContext(ctx context.Context) time.Time {
 // （门不存在，全部否决点自动放行，既有行为零变化）。ctx 已有同分组门时直接
 // 复用：同一请求的全部 failover 重入共享同一阈值。
 func (s *OpenAIGatewayService) withOpenAIProfitControlGate(ctx context.Context, groupID *int64) context.Context {
+	return s.withOpenAIProfitControlGateForModel(ctx, groupID, "")
+}
+
+func (s *OpenAIGatewayService) withOpenAIProfitControlGateForModel(ctx context.Context, groupID *int64, model string) context.Context {
 	if _, suppressed := ctx.Value(openAIProfitControlSuppressCtxKey{}).(struct{}); suppressed {
 		return ctx
 	}
 	if groupID != nil {
-		if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil && existing.groupID == *groupID {
+		if existing, ok := ctx.Value(openAIProfitControlGateCtxKey{}).(*openAIProfitControlGate); ok && existing != nil && existing.groupID == *groupID && (model == "" || existing.model == model) {
 			return ctx
 		}
 	}
-	gate := s.resolveOpenAIProfitControlGate(ctx, groupID)
+	gate := s.resolveOpenAIProfitControlGateForModel(ctx, groupID, model)
 	if gate == nil {
 		// 被调度分组无门（未启用/非 openai/配置读取失败）而 ctx 带着其他分组的
 		// 请求门时清除之：门配置取被调度分组，父分组阈值不得泄漏到成员分组
@@ -215,6 +245,10 @@ func (s *OpenAIGatewayService) withOpenAIProfitControlGate(ctx context.Context, 
 }
 
 func (s *OpenAIGatewayService) resolveOpenAIProfitControlGate(ctx context.Context, groupID *int64) *openAIProfitControlGate {
+	return s.resolveOpenAIProfitControlGateForModel(ctx, groupID, "")
+}
+
+func (s *OpenAIGatewayService) resolveOpenAIProfitControlGateForModel(ctx context.Context, groupID *int64, model string) *openAIProfitControlGate {
 	if s == nil || groupID == nil || *groupID <= 0 {
 		return nil
 	}
@@ -253,19 +287,41 @@ func (s *OpenAIGatewayService) resolveOpenAIProfitControlGate(ctx context.Contex
 	if ctxGroup, ok := ctx.Value(ctxkey.Group).(*Group); ok && IsGroupContextValid(ctxGroup) {
 		billingGroup = ctxGroup
 	}
-	downstream := billingGroup.RateMultiplier
+	groupRate := billingGroup.RateMultiplier
 	if userID, _ := ctx.Value(ctxkey.UserID).(int64); userID > 0 {
-		downstream = s.ResolveUserGroupRateMultiplier(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
+		groupRate = s.ResolveUserGroupRateMultiplier(ctx, userID, billingGroup.ID, billingGroup.RateMultiplier)
 	}
-	downstream *= billingGroup.PeakMultiplierAt(pricingAt)
+	peakRate := billingGroup.PeakMultiplierAt(pricingAt)
+	baseGroupRate := groupRate
+	basePeakRate := peakRate
+	// 模型级独立倍率优先级高于用户/分组默认倍率且不叠加高峰倍率，利润准入必须与实际结算同源，防止亏损放行。
+	if modelOverride, ok := billingGroup.LookupModelRateMultiplier(model); ok {
+		groupRate = modelOverride
+		peakRate = 1.0
+	}
+	downstream := groupRate * peakRate
 
 	deduction := group.ProfitMinMargin + group.ProfitSafetyBuffer
-	threshold := clampProfitControlThreshold(downstream * (1 - deduction))
+	marginFactor := 1 - deduction
+	minOverride := -1.0
+	if minOv, _, hasOv := GroupMinMaxModelRateMultipliers(billingGroup); hasOv {
+		minOverride = minOv
+	}
 	return &openAIProfitControlGate{
-		groupID:   *groupID,
-		platform:  group.Platform,
-		threshold: threshold,
-		pricingAt: pricingAt,
+		groupID:              *groupID,
+		platform:             group.Platform,
+		threshold:            clampProfitControlThreshold(downstream * marginFactor),
+		pricingAt:            pricingAt,
+		model:                model,
+		groupRate:            groupRate,
+		peakRate:             peakRate,
+		baseGroupRate:        baseGroupRate,
+		basePeakRate:         basePeakRate,
+		hasBaseRates:         true,
+		marginFactor:         marginFactor,
+		billingGroupID:       billingGroup.ID,
+		billingGroup:         billingGroup,
+		minModelRateOverride: minOverride,
 	}
 }
 
@@ -297,6 +353,112 @@ func ContextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionRe
 	return context.WithValue(ctx, openAIProfitControlGateCtxKey{}, sel.profitGate)
 }
 
+// profitControlAccountEffectiveRates 在分组配置了模型独立倍率时，结合候选账号映射后的最终上游模型
+// 重算有效下游倍率与利润准入阈值，避免独立倍率挂在账号映射目标模型上时放行亏损账号。
+// 未配置 ModelRateMultipliers 的分组直接返回预计算标量，零额外开销。
+func profitControlAccountEffectiveRates(ctx context.Context, gate *openAIProfitControlGate, account *Account) (float64, float64, float64) {
+	groupRate, peakRate, threshold := gate.groupRate, gate.peakRate, gate.threshold
+	if gate.billingGroup == nil || len(gate.billingGroup.ModelRateMultipliers) == 0 || account == nil {
+		return groupRate, peakRate, threshold
+	}
+	baseGroupRate, basePeakRate := gate.groupRate, gate.peakRate
+	if gate.hasBaseRates {
+		baseGroupRate, basePeakRate = gate.baseGroupRate, gate.basePeakRate
+	}
+	lookupRouting := strings.TrimSpace(gate.routingModel)
+	if lookupRouting == "" {
+		lookupRouting = strings.TrimSpace(gate.model)
+	}
+	mappedModel := ""
+	if lookupRouting != "" {
+		mappedModel = resolveAccountUpstreamModel(account, lookupRouting)
+	}
+	var (
+		override float64
+		ok       bool
+	)
+	origModel := strings.TrimSpace(gate.originalModel)
+	if origModel == "" {
+		origModel = strings.TrimSpace(gate.model)
+	}
+	applyBaseOrOverride := func(ov float64, hit bool) {
+		if hit {
+			groupRate, peakRate = ov, 1.0
+			threshold = clampProfitControlThreshold(ov * gate.marginFactor)
+			return
+		}
+		groupRate, peakRate = baseGroupRate, basePeakRate
+		threshold = clampProfitControlThreshold(baseGroupRate * basePeakRate * gate.marginFactor)
+	}
+	switch gate.billingModelSource {
+	case BillingModelSourceUpstream:
+		if isVolcesEndpointModelID(mappedModel) {
+			override, ok = gate.billingGroup.LookupModelRateMultiplier(mappedModel, lookupRouting, ResolveSeedreamModelAlias(lookupRouting), origModel, ResolveSeedreamModelAlias(origModel))
+		} else {
+			target := mappedModel
+			if target == "" {
+				target = lookupRouting
+			}
+			cands := []string{target, ResolveSeedreamModelAlias(target)}
+			if lookupRouting != "" && isSameCanonicalSeedreamAlias(lookupRouting, target) {
+				cands = append(cands, lookupRouting)
+			}
+			if origModel != "" && isSameCanonicalSeedreamAlias(origModel, target) {
+				cands = append(cands, origModel)
+			}
+			override, ok = gate.billingGroup.LookupModelRateMultiplier(cands...)
+		}
+		applyBaseOrOverride(override, ok)
+	case BillingModelSourceRequested:
+		override, ok = gate.billingGroup.LookupModelRateMultiplier(origModel, ResolveSeedreamModelAlias(origModel))
+		applyBaseOrOverride(override, ok)
+	default:
+		// 默认 channel_mapped（及 response 初始态）：渠道发生跨模型显式改名（且未因无价别名回退）时，
+		// 最终计费固定采用渠道映射模型 lookupRouting；未命中独立倍率时必须恢复基础倍率而非沿用入口模型倍率。
+		if isExplicitChannelCrossModelRename(origModel, lookupRouting) && !gate.unpricedFallback {
+			cands := []string{lookupRouting, ResolveSeedreamModelAlias(lookupRouting)}
+			if isVolcesEndpointModelID(mappedModel) {
+				cands = append(cands, mappedModel)
+			}
+			override, ok = gate.billingGroup.LookupModelRateMultiplier(cands...)
+			applyBaseOrOverride(override, ok)
+		} else {
+			reqRate, reqPeak := baseGroupRate, basePeakRate
+			if ovReq, okReq := gate.billingGroup.LookupModelRateMultiplier(origModel, ResolveSeedreamModelAlias(origModel), lookupRouting, ResolveSeedreamModelAlias(lookupRouting)); okReq {
+				reqRate, reqPeak = ovReq, 1.0
+			}
+			if mappedModel != "" && !strings.EqualFold(mappedModel, lookupRouting) && !isSameCanonicalSeedreamAlias(mappedModel, lookupRouting) {
+				mapRate, mapPeak := baseGroupRate, basePeakRate
+				if ovMap, okMap := gate.billingGroup.LookupModelRateMultiplier(mappedModel, ResolveSeedreamModelAlias(mappedModel)); okMap {
+					mapRate, mapPeak = ovMap, 1.0
+				} else if isVolcesEndpointModelID(mappedModel) {
+					mapRate, mapPeak = reqRate, reqPeak
+				}
+				if mapRate*mapPeak < reqRate*reqPeak {
+					reqRate, reqPeak = mapRate, mapPeak
+				}
+			}
+			groupRate, peakRate = reqRate, reqPeak
+			threshold = clampProfitControlThreshold(reqRate * reqPeak * gate.marginFactor)
+		}
+	}
+	// response 计费模式下真实响应模型在调度时尚未知，可能命中分组内更低的独立倍率（且不叠高峰）；
+	// 存在更低独立倍率时按预计算的保守下界收紧准入阈值，防止亏损放行。
+	if gate.billingModelSource == BillingModelSourceResponse {
+		effectiveDownstream := groupRate * peakRate
+		minOverride := gate.minModelRateOverride
+		if minOverride < 0 {
+			if minOv, _, hasOv := GroupMinMaxModelRateMultipliers(gate.billingGroup); hasOv {
+				minOverride = minOv
+			}
+		}
+		if minOverride >= 0 && minOverride < effectiveDownstream {
+			return minOverride, 1.0, clampProfitControlThreshold(minOverride * gate.marginFactor)
+		}
+	}
+	return groupRate, peakRate, threshold
+}
+
 // openAIProfitControlVetoReason 报告利润门是否否决该账号。ctx 中没有门
 // （分组未启用利润控制或本请求跳门）或账号为 nil 时一律放行。
 func openAIProfitControlVetoReason(ctx context.Context, account *Account) (bool, string) {
@@ -312,8 +474,9 @@ func openAIProfitControlVetoReason(ctx context.Context, account *Account) (bool,
 		return true, openAIProfitFilterReasonInvalidAccountRate
 	}
 	upstream := *account.RateMultiplier
-	if profitControlOverThreshold(upstream, gate.threshold) {
-		openAIProfitControlObserverInstance.recordVeto(gate.groupID, gate.platform, gate.threshold, openAIProfitFilterReasonThreshold)
+	_, _, threshold := profitControlAccountEffectiveRates(ctx, gate, account)
+	if profitControlOverThreshold(upstream, threshold) {
+		openAIProfitControlObserverInstance.recordVeto(gate.groupID, gate.platform, threshold, openAIProfitFilterReasonThreshold)
 		return true, openAIProfitFilterReasonThreshold
 	}
 	return false, ""

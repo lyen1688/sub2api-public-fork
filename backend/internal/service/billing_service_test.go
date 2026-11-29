@@ -1148,13 +1148,25 @@ func TestCalculateGrokImagineImageCostUsesDefaultRateCard(t *testing.T) {
 
 	standard1K := svc.CalculateImageCost("grok-imagine-image", "1K", 1, nil, 1.0)
 	standard2K := svc.CalculateImageCost("grok-imagine-image", "2K", 1, nil, 1.0)
+	standard4K := svc.CalculateImageCost("grok-imagine-image", "4K", 1, nil, 1.0)
 	quality1K := svc.CalculateImageCost("grok-imagine-image-quality", "1K", 1, nil, 1.0)
 	quality2K := svc.CalculateImageCost("grok-imagine-image-quality", "2K", 1, nil, 1.0)
+	quality4K := svc.CalculateImageCost("grok-imagine-image-quality", "4K", 1, nil, 1.0)
+	image20_1K := svc.CalculateImageCost("grok-imagine-image-2.0", "1K", 1, nil, 1.0)
+	image20_2K := svc.CalculateImageCost("grok-imagine-image-2.0", "2K", 1, nil, 1.0)
+	image20_4K := svc.CalculateImageCost("grok-imagine-image-2.0", "4K", 1, nil, 1.0)
+	image20Px4K := svc.CalculateImageCost("grok-imagine-image-2.0", "3840x2160", 1, nil, 1.0)
 
 	require.InDelta(t, 0.02, standard1K.TotalCost, 1e-10)
 	require.InDelta(t, 0.02, standard2K.TotalCost, 1e-10)
+	require.InDelta(t, 0.3, standard4K.TotalCost, 1e-10)
 	require.InDelta(t, 0.05, quality1K.TotalCost, 1e-10)
 	require.InDelta(t, 0.07, quality2K.TotalCost, 1e-10)
+	require.InDelta(t, 0.3, quality4K.TotalCost, 1e-10)
+	require.InDelta(t, 0.06, image20_1K.TotalCost, 1e-10)
+	require.InDelta(t, 0.08, image20_2K.TotalCost, 1e-10)
+	require.InDelta(t, 0.3, image20_4K.TotalCost, 1e-10)
+	require.InDelta(t, 0.3, image20Px4K.TotalCost, 1e-10)
 }
 
 func TestCalculateGrokImagineVideoCostUsesDefaultRateCard(t *testing.T) {

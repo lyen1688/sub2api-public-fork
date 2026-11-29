@@ -9,7 +9,8 @@ import builtinCatalog from './platformCatalog.builtin.json'
  * 生成并校验与后端一致；前端随后端一同构建发布，无需运行时拉取。
  */
 
-export type PlatformGateway = 'anthropic' | 'openai' | 'gemini' | 'antigravity'
+export type PlatformGateway = 'anthropic' | 'openai' | 'gemini' | 'antigravity' | 'media'
+export type PlatformCategory = 'text' | 'image' | 'video' | 'audio'
 export type ProviderRouting = 'by_inbound' | 'by_model'
 export type ProviderNativeProtocol = 'chat_completions' | 'anthropic' | 'responses'
 
@@ -42,6 +43,7 @@ export interface PlatformSpec {
   id: string
   display_name: string
   gateway: PlatformGateway
+  category?: PlatformCategory
   cn_provider: boolean
   litellm_provider?: string
   multi_protocol?: ProviderProfileInfo
@@ -72,6 +74,25 @@ export function listPlatforms(): PlatformSpec[] {
   return catalogState.value.platforms
 }
 
+/** 返回平台所属模型大类，未显式声明时回退为 text。 */
+export function platformCategoryOf(platform: string | null | undefined): PlatformCategory {
+  const spec = getPlatformSpec(platform)
+  return spec?.category ?? 'text'
+}
+
+/** 按模型大类筛选具体平台列表。 */
+export function listPlatformsByCategory(category: PlatformCategory): PlatformSpec[] {
+  return listPlatforms().filter(spec => (spec.category ?? 'text') === category)
+}
+
+export function listPlatformIdsByCategory(category: PlatformCategory): string[] {
+  return listPlatformsByCategory(category).map(spec => spec.id)
+}
+
+export function isMediaPlatform(platform: string | null | undefined): boolean {
+  return getPlatformSpec(platform)?.gateway === 'media'
+}
+
 export function listPlatformIds(): string[] {
   return listPlatforms().map(spec => spec.id)
 }
@@ -89,7 +110,7 @@ export function isKnownPlatform(platform: string | null | undefined): boolean {
 export function supportsUpstreamModelSync(platform: string | null | undefined): boolean {
   const spec = getPlatformSpec(platform?.trim().toLowerCase())
   if (!spec) return false
-  return !!spec.multi_protocol || ['anthropic', 'openai', 'gemini', 'antigravity', 'grok'].includes(spec.id)
+  return !!spec.multi_protocol || spec.gateway === 'media' || ['anthropic', 'openai', 'gemini', 'antigravity', 'grok'].includes(spec.id)
 }
 
 /** 清单中声明了定价目录 provider 的平台才支持同步定价模型。 */

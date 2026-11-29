@@ -740,10 +740,13 @@ func responseModelBillingAdoptable(baseline, response *CostBreakdown, baselineCh
 	if baseline == nil || response == nil {
 		return false
 	}
+	if response.ActualCost > baseline.ActualCost+responseModelBillingCostEpsilon {
+		return false
+	}
 	if response.TotalCost > baseline.TotalCost+responseModelBillingCostEpsilon {
 		return false
 	}
-	if response.TotalCost <= 0 && baseline.TotalCost > 0 {
+	if (response.TotalCost <= 0 && baseline.TotalCost > 0) || (response.ActualCost <= 0 && baseline.ActualCost > 0) {
 		return false
 	}
 	return !baselineChannelPriced || responseChannelPriced
@@ -799,8 +802,20 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		cacheTTLOverridden = (result.Usage.CacheCreation5mTokens + result.Usage.CacheCreation1hTokens) > 0
 	}
 
-	multiplier, imageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, apiKey, user, input.PricingAt)
+	baseTextMultiplier, baseImageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, apiKey, user, input.PricingAt)
 	billingModel := s.recordUsageBillingModel(ctx, apiKey, result, input.ChannelUsageFields)
+	rateCandidates := usageModelRateCandidates(
+		billingModel,
+		input.BillingModelSource,
+		input.OriginalModel,
+		input.ChannelMappedModel,
+		result.UpstreamModel,
+		result.Model,
+		apiKey.Group,
+	)
+	_, multiplier, imageMultiplier, _ := resolveGroupModelUsageMultipliers(
+		ctx, apiKey.Group, baseTextMultiplier, baseImageMultiplier, baseImageMultiplier, rateCandidates...,
+	)
 	cacheStorageCost := s.cacheStorageCost(result, billingModel)
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
@@ -822,13 +837,19 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		result.ImageCount > 0 || result.AudioUsage != nil || result.SearchCount > 0 || result.CacheStorageTokenHours > 0,
 	); responseModel != "" && !strings.EqualFold(responseModel, strings.TrimSpace(billingModel)) {
 		if identified, responseChannelPriced := s.hasIdentifiedResponseModelPricing(ctx, responseModel, apiKey); identified {
-			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, responseModel, multiplier, imageMultiplier, pricingAt)
+			_, responseMultiplier, responseImageMultiplier, _ := resolveGroupModelUsageMultipliers(
+				ctx, apiKey.Group, baseTextMultiplier, baseImageMultiplier, baseImageMultiplier,
+				responseModel, ResolveSeedreamModelAlias(responseModel),
+			)
+			responseCost := s.calculateRecordUsageCost(ctx, result, apiKey, responseModel, responseMultiplier, responseImageMultiplier, pricingAt)
 			baselineChannelPriced := s.resolveChannelPricing(ctx, billingModel, apiKey) != nil
 			if responseModelBillingAdoptable(cost, responseCost, baselineChannelPriced, responseChannelPriced) {
 				// billingModel 到此为止只是定价查表的入参，后续流程只消费 cost，
 				// 因此这里不改写它，改由日志记录实际生效的计费基准。
 				logResponseModelBillingApplied("service.gateway", account, result.RequestID, billingModel, responseModel, cost, responseCost)
 				cost = responseCost
+				multiplier = responseMultiplier
+				imageMultiplier = responseImageMultiplier
 			}
 		}
 	}
@@ -848,13 +869,15 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。纯存储费不是一次模型请求，
 	// 账号统计成本回落 total_cost（官方存储价）。
 	if apiKey.GroupID != nil && !isCacheStorageOnlyResult(result) {
-		applyAccountStatsCost(ctx, usageLog, s.channelService, s.billingService,
+		applyAccountStatsCostWithImageDetails(ctx, usageLog, s.channelService, s.billingService,
 			account.ID, *apiKey.GroupID, result.UpstreamModel, result.Model,
 			// Anthropic's input_tokens excludes cache_read and cache_creation (billed separately);
 			// OpenAI gateway uses actualInputTokens which also excludes cache_read for the same reason.
 			result.Usage.billingUsageTokens(),
 			cost.TotalCost-cacheStorageCost, pricingAt,
 			accountStatsLongContextPricingEnabled(nil), result.upstreamPriceFactor(),
+			optionalStringValue(result.ReasoningEffort),
+			result.ImageInputCount, result.ImageSize, result.ImageOutputSizes,
 		)
 		addCacheStorageToAccountStatsCost(usageLog, cacheStorageCost)
 	}
@@ -927,6 +950,9 @@ func (s *GatewayService) recordUsageMultipliers(ctx context.Context, apiKey *API
 func (s *GatewayService) recordUsageBillingModel(ctx context.Context, apiKey *APIKey, result *ForwardResult, fields ChannelUsageFields) string {
 	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
 	billingModel := concreteBillingModel
+	if fields.BillingModelSource == BillingModelSourceUpstream && strings.TrimSpace(result.UpstreamModel) != "" {
+		billingModel = strings.TrimSpace(result.UpstreamModel)
+	}
 	if fields.BillingModelSource == BillingModelSourceChannelMapped && fields.ChannelMappedModel != "" {
 		billingModel = fields.ChannelMappedModel
 	}
@@ -989,8 +1015,20 @@ func (s *GatewayService) QuoteUsageCost(ctx context.Context, input *RecordUsageI
 	if user == nil {
 		user = input.APIKey.User
 	}
-	multiplier, imageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, input.PricingAt)
+	baseTextMultiplier, baseImageMultiplier, pricingAt := s.recordUsageMultipliers(ctx, input.APIKey, user, input.PricingAt)
 	billingModel := s.recordUsageBillingModel(ctx, input.APIKey, input.Result, input.ChannelUsageFields)
+	rateCandidates := usageModelRateCandidates(
+		billingModel,
+		input.BillingModelSource,
+		input.OriginalModel,
+		input.ChannelMappedModel,
+		input.Result.UpstreamModel,
+		input.Result.Model,
+		input.APIKey.Group,
+	)
+	_, multiplier, imageMultiplier, _ := resolveGroupModelUsageMultipliers(
+		ctx, input.APIKey.Group, baseTextMultiplier, baseImageMultiplier, baseImageMultiplier, rateCandidates...,
+	)
 	cost := s.calculateRecordUsageCost(ctx, input.Result, input.APIKey, billingModel, multiplier, imageMultiplier, pricingAt)
 	if cost == nil {
 		return 0
@@ -1189,7 +1227,8 @@ func (s *GatewayService) calculateImageCost(
 	billingModel string,
 	multiplier float64,
 ) *CostBreakdown {
-	sizeTier := NormalizeImageBillingTierOrDefault(result.ImageSize)
+	sizeTier := normalizeImageCostSizeTier(result.ImageSize)
+	legacySizeTier := legacyThreeTierImageSize(sizeTier)
 	forcePerImage := imageCountBillingApplies(apiKey, result.ImageEndpoint)
 	resolved := s.resolveChannelPricing(ctx, billingModel, apiKey)
 	// 分组定价只有按次/图片模式才能按张结算。token 模式缺少 token 输入时会算出
@@ -1199,7 +1238,8 @@ func (s *GatewayService) calculateImageCost(
 		gid := apiKey.Group.ID
 		cost, err := s.billingService.CalculateCostUnified(CostInput{
 			Ctx: ctx, Model: billingModel, GroupID: &gid, Group: apiKey.Group,
-			RequestCount: result.ImageCount, SizeTier: sizeTier,
+			RequestCount: result.ImageCount, InputImageCount: result.ImageInputCount,
+			OutputImageSizes: result.ImageOutputSizes, SizeTier: sizeTier,
 			RateMultiplier: multiplier, Resolver: s.resolver, Resolved: resolved,
 			ReasoningEffort: optionalStringValue(result.ReasoningEffort),
 		})
@@ -1208,8 +1248,8 @@ func (s *GatewayService) calculateImageCost(
 		}
 	}
 	groupConfig := imagePriceConfigFromAPIKey(apiKey)
-	if apiKeyHasConfiguredImagePrice(apiKey, sizeTier) {
-		return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	if apiKeyHasConfiguredImagePrice(apiKey, legacySizeTier) {
+		return s.billingService.CalculateImageCost(billingModel, legacySizeTier, result.ImageCount, groupConfig, multiplier)
 	}
 	if resolved != nil && resolved.Source == PricingSourceChannel {
 		tokens := UsageTokens{
@@ -1223,17 +1263,19 @@ func (s *GatewayService) calculateImageCost(
 			// calculatePerRequestCost 要用它匹配按上下文分档的单价，不能省略。
 			gid := apiKey.Group.ID
 			cost, err := s.billingService.CalculateCostUnified(CostInput{
-				Ctx:             ctx,
-				Model:           billingModel,
-				GroupID:         &gid,
-				Group:           apiKey.Group,
-				Tokens:          tokens,
-				RequestCount:    result.ImageCount,
-				SizeTier:        sizeTier,
-				ReasoningEffort: optionalStringValue(result.ReasoningEffort),
-				RateMultiplier:  multiplier,
-				Resolver:        s.resolver,
-				Resolved:        resolved,
+				Ctx:              ctx,
+				Model:            billingModel,
+				GroupID:          &gid,
+				Group:            apiKey.Group,
+				Tokens:           tokens,
+				RequestCount:     result.ImageCount,
+				InputImageCount:  result.ImageInputCount,
+				OutputImageSizes: result.ImageOutputSizes,
+				SizeTier:         sizeTier,
+				ReasoningEffort:  optionalStringValue(result.ReasoningEffort),
+				RateMultiplier:   multiplier,
+				Resolver:         s.resolver,
+				Resolved:         resolved,
 			})
 			if err != nil {
 				logger.LegacyPrintf("service.gateway", "Calculate image channel cost failed: %v", err)
@@ -1265,7 +1307,14 @@ func (s *GatewayService) calculateImageCost(
 		// token 模式 + 开关强制按张：跳过 token 分支，落到下面的按张计费。
 	}
 
-	return s.billingService.CalculateImageCost(billingModel, sizeTier, result.ImageCount, groupConfig, multiplier)
+	if bd, ok := calculateDefaultSeedreamImageCost(
+		apiKey, billingModel, result.Model, sizeTier,
+		result.ImageCount, result.ImageInputCount, result.ImageOutputSizes, multiplier,
+	); ok {
+		return bd
+	}
+
+	return s.billingService.CalculateImageCost(billingModel, legacySizeTier, result.ImageCount, groupConfig, multiplier)
 }
 
 func (usage ClaudeUsage) billingUsageTokens() UsageTokens {
@@ -1301,6 +1350,9 @@ func (s *GatewayService) calculateTokenCost(
 	if s.resolver != nil && apiKey.Group != nil {
 		gid := apiKey.Group.ID
 		resolved = s.resolver.Resolve(ctx, PricingInput{Model: billingModel, GroupID: &gid, Group: apiKey.Group})
+		if resolved != nil && resolved.Mode == BillingModeImage {
+			return &CostBreakdown{BillingMode: string(BillingModeImage)}
+		}
 	}
 
 	cost, err := s.billingService.CalculateTokenCostForRequest(TokenCostRequest{
@@ -1382,11 +1434,9 @@ func (s *GatewayService) buildRecordUsageLog(
 		DurationMs:               &durationMs,
 		FirstTokenMs:             result.FirstTokenMs,
 		ImageCount:               result.ImageCount,
-		ImageSize:                optionalTrimmedStringPtr(result.ImageSize),
 		ImageInputSize:           optionalTrimmedStringPtr(result.ImageInputSize),
 		ImageOutputSize:          optionalTrimmedStringPtr(result.ImageOutputSize),
 		ImageSizeSource:          optionalTrimmedStringPtr(result.ImageSizeSource),
-		ImageSizeBreakdown:       result.ImageSizeBreakdown,
 		CacheTTLOverridden:       cacheTTLOverridden,
 		ChannelID:                optionalInt64Ptr(input.ChannelID),
 		ModelMappingChain:        optionalTrimmedStringPtr(input.ModelMappingChain),
@@ -1397,12 +1447,14 @@ func (s *GatewayService) buildRecordUsageLog(
 		SubscriptionID:           optionalSubscriptionID(subscription),
 		CreatedAt:                time.Now(),
 	}
+	usageLog.ImageSize, usageLog.ImageSizeBreakdown = PersistableUsageLogImageSize(result.ImageSize, cloneImageSizeBreakdown(result.ImageSizeBreakdown), result.ImageCount)
 	if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(BillingModeToken)) {
 		usageLog.RateMultiplier = imageMultiplier
 	}
 	if cost != nil {
 		usageLog.InputCost = cost.InputCost
 		usageLog.OutputCost = cost.OutputCost
+		usageLog.ImageInputCost = cost.ImageInputCost
 		usageLog.ImageOutputCost = cost.ImageOutputCost
 		usageLog.CacheCreationCost = cost.CacheCreationCost
 		usageLog.CacheReadCost = cost.CacheReadCost

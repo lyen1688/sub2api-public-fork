@@ -14,6 +14,9 @@ export interface UserAvailableGroup {
   subscription_type: string
   /** 分组默认倍率。用户专属倍率（若有）通过 /groups/rates 获取后在前端 join。 */
   rate_multiplier: number
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
+  model_rate_multipliers?: Record<string, number> | null
   peak_rate_enabled: boolean
   peak_start: string
   peak_end: string
@@ -51,6 +54,8 @@ export interface UserSupportedModelPricing {
   image_input_price: number | null
   image_output_price: number | null
   per_request_price: number | null
+  per_input_image_price?: number | null
+  free_input_image_count?: number | null
   intervals: UserPricingInterval[]
 }
 

@@ -19,13 +19,27 @@ const (
 	PlatformGatewayGemini PlatformGateway = "gemini"
 	// PlatformGatewayAntigravity 由 Antigravity 网关处理。
 	PlatformGatewayAntigravity PlatformGateway = "antigravity"
+	// PlatformGatewayMedia 由独立媒体插件网关处理（图片/视频/语音专属平台，与文本网关隔离）。
+	PlatformGatewayMedia PlatformGateway = "media"
+)
+
+// PlatformCategory 标识平台所属的模型大类。
+// 历史未显式声明类目的平台默认归为 PlatformCategoryText，保证向后兼容。
+type PlatformCategory string
+
+const (
+	PlatformCategoryText  PlatformCategory = "text"
+	PlatformCategoryImage PlatformCategory = "image"
+	PlatformCategoryVideo PlatformCategory = "video"
+	PlatformCategoryAudio PlatformCategory = "audio"
 )
 
 // PlatformSpec 描述一个具体（非 composite）平台。
 type PlatformSpec struct {
-	ID          string          `json:"id"`
-	DisplayName string          `json:"display_name"`
-	Gateway     PlatformGateway `json:"gateway"`
+	ID          string           `json:"id"`
+	DisplayName string           `json:"display_name"`
+	Gateway     PlatformGateway  `json:"gateway"`
+	Category    PlatformCategory `json:"category"`
 	// CNProvider 标识国产单一厂商（Kimi / 智谱 / DeepSeek / MiniMax），共享国产
 	// 供应商的余额 / Coding Plan 等能力。
 	CNProvider bool `json:"cn_provider"`
@@ -35,19 +49,20 @@ type PlatformSpec struct {
 
 // platformList 的顺序即平台的展示顺序。
 var platformList = []PlatformSpec{
-	{ID: PlatformAnthropic, DisplayName: "Anthropic", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "anthropic"},
-	{ID: PlatformOpenAI, DisplayName: "OpenAI", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "openai"},
-	{ID: PlatformGemini, DisplayName: "Gemini", Gateway: PlatformGatewayGemini, LiteLLMProvider: "gemini"},
-	{ID: PlatformAntigravity, DisplayName: "Antigravity", Gateway: PlatformGatewayAntigravity, LiteLLMProvider: "anthropic"},
-	{ID: PlatformGrok, DisplayName: "Grok", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "xai"},
-	{ID: PlatformKimi, DisplayName: "Kimi", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "moonshot"},
-	{ID: PlatformZhipu, DisplayName: "Zhipu GLM", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "zhipu"},
-	{ID: PlatformDeepseek, DisplayName: "DeepSeek", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "deepseek"},
-	{ID: PlatformMiniMax, DisplayName: "MiniMax", Gateway: PlatformGatewayOpenAI, CNProvider: true, LiteLLMProvider: "minimax"},
-	{ID: PlatformOpenCodeGo, DisplayName: "OpenCode", Gateway: PlatformGatewayOpenAI, LiteLLMProvider: "opencode-go"},
-	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, LiteLLMProvider: "typesafe"},
-	{ID: PlatformCommandCode, DisplayName: "Command Code", Gateway: PlatformGatewayOpenAI},
-	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI},
+	{ID: PlatformAnthropic, DisplayName: "Anthropic", Gateway: PlatformGatewayAnthropic, Category: PlatformCategoryText, LiteLLMProvider: "anthropic"},
+	{ID: PlatformOpenAI, DisplayName: "OpenAI", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, LiteLLMProvider: "openai"},
+	{ID: PlatformGemini, DisplayName: "Gemini", Gateway: PlatformGatewayGemini, Category: PlatformCategoryText, LiteLLMProvider: "gemini"},
+	{ID: PlatformAntigravity, DisplayName: "Antigravity", Gateway: PlatformGatewayAntigravity, Category: PlatformCategoryText, LiteLLMProvider: "anthropic"},
+	{ID: PlatformGrok, DisplayName: "Grok", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, LiteLLMProvider: "xai"},
+	{ID: PlatformKimi, DisplayName: "Kimi", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, CNProvider: true, LiteLLMProvider: "moonshot"},
+	{ID: PlatformZhipu, DisplayName: "Zhipu GLM", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, CNProvider: true, LiteLLMProvider: "zhipu"},
+	{ID: PlatformDeepseek, DisplayName: "DeepSeek", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, CNProvider: true, LiteLLMProvider: "deepseek"},
+	{ID: PlatformMiniMax, DisplayName: "MiniMax", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, CNProvider: true, LiteLLMProvider: "minimax"},
+	{ID: PlatformOpenCodeGo, DisplayName: "OpenCode", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText, LiteLLMProvider: "opencode-go"},
+	{ID: PlatformTypeSafe, DisplayName: "TypeSafe / Jev", Gateway: PlatformGatewayAnthropic, Category: PlatformCategoryText, LiteLLMProvider: "typesafe"},
+	{ID: PlatformCommandCode, DisplayName: "Command Code", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText},
+	{ID: PlatformCline, DisplayName: "Cline", Gateway: PlatformGatewayOpenAI, Category: PlatformCategoryText},
+	{ID: PlatformSeedream, DisplayName: "Seedream", Gateway: PlatformGatewayMedia, Category: PlatformCategoryImage},
 }
 
 var platformIndex = func() map[string]int {
@@ -134,4 +149,44 @@ func UsesOpenAIGateway(id string) bool {
 func IsCNProviderPlatform(id string) bool {
 	spec, ok := LookupPlatform(id)
 	return ok && spec.CNProvider
+}
+
+// EffectiveCategory 返回平台的有效模型大类，未显式声明时回退为 text。
+func (s PlatformSpec) EffectiveCategory() PlatformCategory {
+	if s.Category == "" {
+		return PlatformCategoryText
+	}
+	return s.Category
+}
+
+// PlatformCategoryOf O(1) 返回指定平台的模型大类；未知平台默认返回 text。
+func PlatformCategoryOf(id string) PlatformCategory {
+	spec, ok := LookupPlatform(id)
+	if !ok {
+		return PlatformCategoryText
+	}
+	return spec.EffectiveCategory()
+}
+
+// IsMediaPlatform O(1) 报告平台是否属于独立媒体网关族（图片/视频/语音）。
+func IsMediaPlatform(id string) bool {
+	spec, ok := LookupPlatform(id)
+	return ok && spec.Gateway == PlatformGatewayMedia
+}
+
+// IsValidPlatformCategory 检查类目枚举值是否合法。
+func IsValidPlatformCategory(cat PlatformCategory) bool {
+	switch cat {
+	case PlatformCategoryText, PlatformCategoryImage, PlatformCategoryVideo, PlatformCategoryAudio:
+		return true
+	default:
+		return false
+	}
+}
+
+// PlatformIDsByCategory 返回指定模型大类下的全部具体平台标识。
+func PlatformIDsByCategory(cat PlatformCategory) []string {
+	return PlatformIDsWhere(func(spec PlatformSpec) bool {
+		return spec.EffectiveCategory() == cat
+	})
 }

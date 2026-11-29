@@ -7,6 +7,7 @@ package service
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -30,7 +31,9 @@ type ProfitPreviewGroupInput struct {
 	// UserOverrides 为该分组所有用户覆盖倍率（user_id → 倍率）。
 	UserOverrides map[int64]float64
 	// Models 为该分组近期主力模型清单。
-	Models []string
+	Models              []string
+	BillingModelSource  string
+	ChannelModelMapping map[string]string
 	// AssumeEnabled 在分组当前关闭时仍按其保存配置启用利润门，供部署前执行
 	// “先关组、预演、逐组重开”。
 	AssumeEnabled bool
@@ -55,7 +58,13 @@ type ProfitPreviewAccountVerdict struct {
 	// RejectedUnderMinD 表示账号在最低有效 D（用户覆盖最坏口径）下会被排除。
 	RejectedUnderMinD bool `json:"rejected_under_min_d,omitempty"`
 	// SupportedModels 为该账号支持的主力模型子集。
-	SupportedModels []string `json:"supported_models,omitempty"`
+	SupportedModels []string                             `json:"supported_models,omitempty"`
+	ModelVerdicts   map[string]ProfitPreviewModelVerdict `json:"model_verdicts,omitempty"`
+}
+
+type ProfitPreviewModelVerdict struct {
+	Class             string `json:"class"`
+	RejectedUnderMinD bool   `json:"rejected_under_min_d,omitempty"`
 }
 
 // ProfitPreviewGroupReport 是单分组的预演报告。
@@ -127,13 +136,92 @@ func PreviewProfitAdmission(inputs []ProfitPreviewGroupInput, evalAt time.Time) 
 				continue
 			}
 			verdict := previewAccountProfitAdmission(account, effectiveGate, thresholdDefault, thresholdMinD, evalAt)
-			admittedDefault := verdict.Class == ProfitPreviewClassAdmitted
-			admittedMinD := admittedDefault && !verdict.RejectedUnderMinD
 			for _, model := range in.Models {
 				if !account.IsModelSupported(model) {
 					continue
 				}
 				verdict.SupportedModels = append(verdict.SupportedModels, model)
+				modelBaseRate := group.RateMultiplier
+				modelMinRate := minRate
+				modelBasePeak := peak
+				modelMinPeak := peak
+				mappedModel := model
+				if mapped, hasMap := in.ChannelModelMapping[model]; hasMap && strings.TrimSpace(mapped) != "" {
+					mappedModel = strings.TrimSpace(mapped)
+				}
+				accountUpstream := resolveAccountUpstreamModel(account, mappedModel)
+				var modelOverride float64
+				var hasModelOverride bool
+				switch in.BillingModelSource {
+				case BillingModelSourceUpstream:
+					if isVolcesEndpointModelID(accountUpstream) {
+						modelOverride, hasModelOverride = group.LookupModelRateMultiplier(accountUpstream, mappedModel, ResolveSeedreamModelAlias(mappedModel), model, ResolveSeedreamModelAlias(model))
+					} else {
+						target := accountUpstream
+						if target == "" {
+							target = mappedModel
+						}
+						cands := []string{target, ResolveSeedreamModelAlias(target)}
+						if mappedModel != "" && isSameCanonicalSeedreamAlias(mappedModel, target) {
+							cands = append(cands, mappedModel)
+						}
+						if model != "" && isSameCanonicalSeedreamAlias(model, target) {
+							cands = append(cands, model)
+						}
+						modelOverride, hasModelOverride = group.LookupModelRateMultiplier(cands...)
+					}
+				case BillingModelSourceRequested:
+					modelOverride, hasModelOverride = group.LookupModelRateMultiplier(model, ResolveSeedreamModelAlias(model))
+				default:
+					if isExplicitChannelCrossModelRename(model, mappedModel) {
+						if isVolcesEndpointModelID(accountUpstream) {
+							modelOverride, hasModelOverride = group.LookupModelRateMultiplier(mappedModel, ResolveSeedreamModelAlias(mappedModel), accountUpstream)
+						} else {
+							modelOverride, hasModelOverride = group.LookupModelRateMultiplier(mappedModel, ResolveSeedreamModelAlias(mappedModel))
+						}
+					} else {
+						ovReq, okReq := group.LookupModelRateMultiplier(model, ResolveSeedreamModelAlias(model))
+						ovMap, okMap := group.LookupModelRateMultiplier(accountUpstream, ResolveSeedreamModelAlias(accountUpstream))
+						switch {
+						case okReq && okMap:
+							modelOverride, hasModelOverride = math.Min(ovReq, ovMap), true
+						case okMap:
+							modelOverride, hasModelOverride = ovMap, true
+						case okReq:
+							modelOverride, hasModelOverride = ovReq, true
+						}
+					}
+				}
+				if hasModelOverride {
+					modelBaseRate = modelOverride
+					modelMinRate = modelOverride
+					modelBasePeak = 1.0
+					modelMinPeak = 1.0
+				}
+				if in.BillingModelSource == BillingModelSourceResponse && len(group.ModelRateMultipliers) > 0 {
+					if lowestOverride, _, hasOv := GroupMinMaxModelRateMultipliers(group); hasOv {
+						if lowestOverride < modelBaseRate*modelBasePeak {
+							modelBaseRate = lowestOverride
+							modelBasePeak = 1.0
+						}
+						if lowestOverride < modelMinRate*modelMinPeak {
+							modelMinRate = lowestOverride
+							modelMinPeak = 1.0
+						}
+					}
+				}
+				modelThresholdDefault := clampProfitControlThreshold(modelBaseRate * modelBasePeak * (1 - deduction))
+				modelThresholdMinD := clampProfitControlThreshold(modelMinRate * modelMinPeak * (1 - deduction))
+				baseModelVerdict := previewAccountProfitAdmission(account, effectiveGate, modelThresholdDefault, modelThresholdMinD, evalAt)
+				modelVerdict := ProfitPreviewModelVerdict{Class: baseModelVerdict.Class, RejectedUnderMinD: baseModelVerdict.RejectedUnderMinD}
+				if hasModelOverride || (in.BillingModelSource == BillingModelSourceResponse && len(group.ModelRateMultipliers) > 0) {
+					if verdict.ModelVerdicts == nil {
+						verdict.ModelVerdicts = make(map[string]ProfitPreviewModelVerdict)
+					}
+					verdict.ModelVerdicts[model] = modelVerdict
+				}
+				admittedDefault := modelVerdict.Class == ProfitPreviewClassAdmitted
+				admittedMinD := admittedDefault && !modelVerdict.RejectedUnderMinD
 				if admittedDefault {
 					report.RemainingByModel[model]++
 				}

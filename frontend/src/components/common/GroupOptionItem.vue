@@ -26,13 +26,17 @@
     <div class="flex shrink-0 items-center gap-2 pt-0.5">
       <div class="flex shrink-0 flex-col items-end gap-1">
         <!-- Rate pill (platform color) -->
-        <span v-if="rateMultiplier !== undefined" :class="['inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold', ratePillClass]">
-          <template v-if="hasCustomRate">
+        <span
+          v-if="rateMultiplier !== undefined"
+          :class="['inline-flex items-center whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold', ratePillClass]"
+          :title="rateTooltip || undefined"
+        >
+          <template v-if="hasCustomRate && !hasModelRateRange">
             <span class="mr-1 line-through opacity-50">{{ rateMultiplier }}x</span>
             <span class="font-bold">{{ userRateMultiplier }}x</span>
           </template>
           <template v-else>
-            {{ rateMultiplier }}x {{ t('admin.groups.rateLabel') }}
+            {{ formattedRateLabel }} {{ t('admin.groups.rateLabel') }}
           </template>
         </span>
         <span
@@ -65,6 +69,11 @@ import GroupBadge from './GroupBadge.vue'
 import type { SubscriptionType, GroupPlatform } from '@/types'
 import { useAppStore } from '@/stores/app'
 import { formatPeakRateWindow, serverTimezoneLabel } from '@/utils/peak-rate'
+import {
+  buildGroupRateTooltip,
+  computeGroupRateRange,
+  formatGroupRateLabel
+} from '@/utils/customGroupRateDisplay'
 
 const { t } = useI18n()
 
@@ -73,6 +82,7 @@ interface Props {
   platform: GroupPlatform
   subscriptionType?: SubscriptionType
   rateMultiplier?: number
+  modelRateMultipliers?: Record<string, number> | null
   userRateMultiplier?: number | null
   peakRateEnabled?: boolean
   peakStart?: string
@@ -123,6 +133,23 @@ const peakRateTitle = computed(() => {
   return t('common.peakRateTooltip', { window: peakRateText.value })
 })
 
+const effectiveBaseRate = computed(() => {
+  if (hasCustomRate.value && props.userRateMultiplier !== null && props.userRateMultiplier !== undefined) {
+    return props.userRateMultiplier
+  }
+  return props.rateMultiplier
+})
+
+const hasModelRateRange = computed(() =>
+  computeGroupRateRange(effectiveBaseRate.value, props.modelRateMultipliers).hasRange
+)
+const formattedRateLabel = computed(() =>
+  formatGroupRateLabel(effectiveBaseRate.value, props.modelRateMultipliers)
+)
+const rateTooltip = computed(() =>
+  buildGroupRateTooltip(effectiveBaseRate.value, props.modelRateMultipliers, t('mediaAdmin.defaultRateLabel'))
+)
+
 // Rate pill color matches platform badge color
 const ratePillClass = computed(() => {
   switch (props.platform) {
@@ -132,6 +159,8 @@ const ratePillClass = computed(() => {
       return 'bg-green-50 text-green-700 dark:bg-green-900/20 dark:text-green-400'
     case 'gemini':
       return 'bg-sky-50 text-sky-700 dark:bg-sky-900/20 dark:text-sky-400'
+    case 'seedream':
+      return 'bg-fuchsia-50 text-fuchsia-700 dark:bg-fuchsia-900/20 dark:text-fuchsia-400'
     default: // antigravity and others
       return 'bg-violet-50 text-violet-700 dark:bg-violet-900/20 dark:text-violet-400'
   }

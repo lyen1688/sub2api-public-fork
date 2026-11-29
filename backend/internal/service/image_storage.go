@@ -17,10 +17,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
-const defaultImageMaxDownloadBytes int64 = 32 << 20 // 32 MiB
+const (
+	defaultImageMaxDownloadBytes int64 = 32 << 20  // 32 MiB
+	defaultVideoMaxDownloadBytes int64 = 256 << 20 // 256 MiB
+)
 
 // ImageStorage 把图片字节写入对象存储并返回可访问 URL。
 //
@@ -37,10 +41,14 @@ type ImageStorage interface {
 // 把上游生图响应里的每张图片（b64_json 解码 / url 下载）转存到对象存储，
 // 并把响应结果改写为只含短链接的紧凑 JSON，从而避免大 base64 落 Redis。
 type ImageResultUploader struct {
-	storage          ImageStorage
-	httpClient       *http.Client
-	prefix           string
-	maxDownloadBytes int64
+	storage               ImageStorage
+	httpClient            *http.Client
+	prefix                string
+	videoPrefix           string
+	audioPrefix           string
+	maxDownloadBytes      int64
+	videoMaxDownloadBytes int64
+	preferUpstreamURL     bool
 }
 
 // NewImageResultUploader 构造一个 uploader；storage 为 nil 时 Rewrite 直接透传。
@@ -50,12 +58,32 @@ func NewImageResultUploader(storage ImageStorage, prefix string, maxDownloadByte
 	}
 	if maxDownloadBytes <= 0 {
 		maxDownloadBytes = defaultImageMaxDownloadBytes
+	} else if maxDownloadBytes > maxAllowedImageDownloadBytes {
+		maxDownloadBytes = maxAllowedImageDownloadBytes
 	}
 	return &ImageResultUploader{
-		storage:          storage,
-		httpClient:       httpClient,
-		prefix:           prefix,
-		maxDownloadBytes: maxDownloadBytes,
+		storage:               storage,
+		httpClient:            httpClient,
+		prefix:                normalizeStoragePrefix(prefix, "images/"),
+		videoPrefix:           "videos/",
+		audioPrefix:           "audio/",
+		maxDownloadBytes:      maxDownloadBytes,
+		videoMaxDownloadBytes: defaultVideoMaxDownloadBytes,
+	}
+}
+
+// ConfigureMediaPrefixes 配置视频与预留语音前缀及下载体积上限。
+func (u *ImageResultUploader) ConfigureMediaPrefixes(videoPrefix, audioPrefix string, videoMaxDownloadBytes int64) {
+	if u == nil {
+		return
+	}
+	u.videoPrefix = normalizeStoragePrefix(videoPrefix, "videos/")
+	u.audioPrefix = normalizeStoragePrefix(audioPrefix, "audio/")
+	if videoMaxDownloadBytes > 0 {
+		if videoMaxDownloadBytes > maxAllowedVideoDownloadBytes {
+			videoMaxDownloadBytes = maxAllowedVideoDownloadBytes
+		}
+		u.videoMaxDownloadBytes = videoMaxDownloadBytes
 	}
 }
 
@@ -178,6 +206,99 @@ func stripIPv6Zone(host string) string {
 	return host
 }
 
+// SetPreferUpstreamURL 开启后，上游已提供合法 http(s) 官方临时 URL 时直接透传，零下载不转存 R2。
+func (u *ImageResultUploader) SetPreferUpstreamURL(prefer bool) {
+	if u != nil {
+		u.preferUpstreamURL = prefer
+	}
+}
+
+func sanitizeStorageTaskID(taskID string) string {
+	trimmed := strings.TrimSpace(taskID)
+	if trimmed == "" {
+		return "media"
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			_ = b.WriteByte(ch)
+		}
+	}
+	if b.Len() == 0 {
+		return "media"
+	}
+	return b.String()
+}
+
+// UploadMediaBytes 将无官方 URL 的二进制媒体（图片/视频/语音）按类目前缀上传至对象存储。
+func (u *ImageResultUploader) UploadMediaBytes(ctx context.Context, category domain.PlatformCategory, taskID string, index int, contentType string, data []byte) (string, error) {
+	if u == nil || u.storage == nil {
+		return "", errors.New("media object storage is unavailable")
+	}
+	prefix := normalizeStoragePrefix(u.prefix, "images/")
+	limit := u.effectiveMaxDownloadBytes()
+	switch category {
+	case domain.PlatformCategoryVideo:
+		prefix = normalizeStoragePrefix(u.videoPrefix, "videos/")
+		if u.videoMaxDownloadBytes > 0 {
+			limit = u.videoMaxDownloadBytes
+		} else {
+			limit = defaultVideoMaxDownloadBytes
+		}
+		if limit > maxAllowedVideoDownloadBytes {
+			limit = maxAllowedVideoDownloadBytes
+		}
+	case domain.PlatformCategoryAudio:
+		prefix = normalizeStoragePrefix(u.audioPrefix, "audio/")
+	}
+	if int64(len(data)) > limit {
+		return "", fmt.Errorf("media object exceeds %d bytes", limit)
+	}
+	ext := mediaExtensionForContentType(contentType, category)
+	key := prefix + sanitizeStorageTaskID(taskID) + "-" + strconv.Itoa(index) + ext
+	return u.storage.Save(ctx, key, contentType, data)
+}
+
+func isDirectUpstreamHTTPURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return (scheme == "https" || scheme == "http") && parsed.Host != ""
+}
+
+func mediaExtensionForContentType(contentType string, category domain.PlatformCategory) string {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch ct {
+	case "video/mp4":
+		return ".mp4"
+	case "video/webm":
+		return ".webm"
+	case "video/quicktime":
+		return ".mov"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "audio/ogg":
+		return ".ogg"
+	}
+	if category == domain.PlatformCategoryVideo {
+		return ".mp4"
+	}
+	if category == domain.PlatformCategoryAudio {
+		return ".mp3"
+	}
+	return extensionForContentType(ct)
+}
+
 // Rewrite 将 result（上游生图响应 JSON）里的每张图片转存到对象存储，
 // 返回改写后的紧凑结果（data[i].url 指向对象存储，b64_json 被移除）。
 // 任一图片转存失败即返回 error（调用方据此将任务标记为失败，绝不把大 blob 落 Redis）。
@@ -202,6 +323,28 @@ func (u *ImageResultUploader) Rewrite(ctx context.Context, taskID string, result
 		return result, nil
 	}
 	for i, item := range items {
+		// 兼容 Seedream 等上游在成功响应 data[] 中附带的逐图 error 项：
+		// 当 url/b64_json 缺失或为 null/"" 且显式带非空 error 时原样保留，避免把同批其他成功图片整批判失败。
+		if rawErr, hasErr := item["error"]; hasErr {
+			trimmedErr := strings.TrimSpace(string(rawErr))
+			hasValidURL := hasNonEmptyJSONString(item["url"])
+			hasValidB64 := hasNonEmptyJSONString(item["b64_json"])
+			if !hasValidURL && !hasValidB64 && trimmedErr != "" && trimmedErr != "null" {
+				items[i] = item
+				continue
+			}
+		}
+		if u.preferUpstreamURL {
+			if raw, ok := item["url"]; ok {
+				var rawURL string
+				if err := json.Unmarshal(raw, &rawURL); err == nil && isDirectUpstreamHTTPURL(rawURL) {
+					// 上游已返回合法官方临时 URL：零中转、零 R2 写入，仅清理冗余 b64_json。
+					delete(item, "b64_json")
+					items[i] = item
+					continue
+				}
+			}
+		}
 		data, contentType, err := u.fetchImageBytes(ctx, item)
 		if err != nil {
 			return nil, fmt.Errorf("image %d: %w", i, err)
@@ -258,6 +401,23 @@ func (u *ImageResultUploader) fetchImageBytes(ctx context.Context, item map[stri
 	return nil, "", errors.New("image item has neither b64_json nor url")
 }
 
+func hasNonEmptyJSONString(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return strings.TrimSpace(s) != ""
+}
+
+func (u *ImageResultUploader) effectiveMaxDownloadBytes() int64 {
+	if u != nil && u.maxDownloadBytes > 0 {
+		return u.maxDownloadBytes
+	}
+	return defaultImageMaxDownloadBytes
+}
 func (u *ImageResultUploader) decodeImageDataURL(rawURL string) ([]byte, string, error) {
 	header, payload, ok := strings.Cut(rawURL[len("data:"):], ",")
 	if !ok {
@@ -325,9 +485,9 @@ func (u *ImageResultUploader) download(ctx context.Context, rawURL string) ([]by
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, "", fmt.Errorf("download image: unexpected status %d", resp.StatusCode)
 	}
-	limit := u.maxDownloadBytes
-	if limit <= 0 {
-		limit = defaultImageMaxDownloadBytes
+	limit := u.effectiveMaxDownloadBytes()
+	if limit > maxAllowedImageDownloadBytes {
+		limit = maxAllowedImageDownloadBytes
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
@@ -347,7 +507,7 @@ func (u *ImageResultUploader) download(ctx context.Context, rawURL string) ([]by
 }
 
 func (u *ImageResultUploader) buildKey(taskID string, index int, contentType string) string {
-	return u.prefix + taskID + "-" + strconv.Itoa(index) + extensionForContentType(contentType)
+	return normalizeStoragePrefix(u.prefix, "images/") + sanitizeStorageTaskID(taskID) + "-" + strconv.Itoa(index) + extensionForContentType(contentType)
 }
 
 func detectImageContentType(data []byte) string {

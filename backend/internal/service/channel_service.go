@@ -814,11 +814,15 @@ func checkPricesNotNegative(p ChannelModelPricing) error {
 		{"image_input_price", p.ImageInputPrice},
 		{"image_output_price", p.ImageOutputPrice},
 		{"per_request_price", p.PerRequestPrice},
+		{"per_input_image_price", p.PerInputImagePrice},
 	}
 	for _, c := range checks {
 		if c.val != nil && *c.val < 0 {
 			return infraerrors.BadRequest("NEGATIVE_PRICE", fmt.Sprintf("%s must be >= 0", c.field))
 		}
+	}
+	if p.FreeInputImageCount != nil && *p.FreeInputImageCount < 0 {
+		return infraerrors.BadRequest("NEGATIVE_PRICE", "free_input_image_count must be >= 0")
 	}
 	for _, c := range []struct {
 		field string

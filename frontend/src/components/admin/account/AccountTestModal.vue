@@ -81,6 +81,41 @@
         />
       </div>
 
+      <div v-if="isSeedreamAccount" class="space-y-3 rounded-xl border border-gray-200 bg-gray-50/70 p-3.5 dark:border-dark-600 dark:bg-dark-700/40" data-testid="seedream-test-options">
+        <div class="space-y-1.5">
+          <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+            {{ t('mediaAdmin.seedreamTest.sizeLabel') }}
+          </label>
+          <Select v-model="seedreamSizePreset" :options="seedreamSizeOptions" :disabled="status === 'connecting'" />
+          <input
+            v-if="seedreamSizePreset === 'custom'"
+            v-model.trim="seedreamCustomSize"
+            type="text"
+            class="input mt-1.5 w-full text-sm"
+            :placeholder="t('mediaAdmin.seedreamTest.customSizePlaceholder')"
+            :disabled="status === 'connecting'"
+          />
+        </div>
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('mediaAdmin.seedreamTest.responseFormatLabel') }}</label>
+            <Select v-model="seedreamResponseFormat" :options="seedreamResponseFormatOptions" :disabled="status === 'connecting'" />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('mediaAdmin.seedreamTest.outputFormatLabel') }}</label>
+            <Select v-model="seedreamOutputFormat" :options="seedreamOutputFormatOptions" :disabled="status === 'connecting'" />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('mediaAdmin.seedreamTest.watermarkLabel') }}</label>
+            <Select v-model="seedreamWatermark" :options="seedreamWatermarkOptions" :disabled="status === 'connecting'" />
+          </div>
+          <div class="space-y-1">
+            <label class="text-xs font-medium text-gray-600 dark:text-gray-400">{{ t('mediaAdmin.seedreamTest.streamLabel') }}</label>
+            <Select v-model="seedreamStreamMode" :options="seedreamStreamOptions" :disabled="status === 'connecting'" />
+          </div>
+        </div>
+      </div>
+
       <div v-if="supportsPromptInput" class="space-y-1.5">
         <TextArea
           v-model="testPrompt"
@@ -90,6 +125,19 @@
           :disabled="status === 'connecting'"
           rows="3"
         />
+        <div v-if="isSeedreamAccount" class="flex flex-wrap items-center gap-1.5 pt-0.5">
+          <span class="text-xs text-gray-500 dark:text-gray-400">{{ t('mediaAdmin.seedreamTest.quickPromptsLabel') }}</span>
+          <button
+            v-for="preset in seedreamPromptPresets"
+            :key="preset.key"
+            type="button"
+            class="rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-xs text-gray-600 transition-colors hover:border-primary-400 hover:text-primary-600 dark:border-dark-600 dark:bg-dark-700 dark:text-gray-300"
+            :disabled="status === 'connecting'"
+            @click="testPrompt = preset.prompt"
+          >
+            {{ preset.label }}
+          </button>
+        </div>
       </div>
       <p
         v-else-if="isGrokAccount && promptInputHint"
@@ -119,6 +167,15 @@
                 : t('common.noFileSelected')
             }}
           </span>
+          <button
+            v-if="uploadImageName"
+            type="button"
+            class="shrink-0 text-xs text-red-500 hover:underline"
+            :disabled="status === 'connecting'"
+            @click="clearMediaUploads"
+          >
+            {{ t('mediaAdmin.seedreamTest.clearImage') }}
+          </button>
           <input
             ref="imageFileInput"
             type="file"
@@ -238,13 +295,24 @@
             <img
               :src="image.url"
               :alt="t('admin.accounts.imagePreviewAlt', { index: index + 1 })"
+              referrerpolicy="no-referrer"
               class="max-h-[360px] w-full object-contain"
             />
             <div class="absolute inset-0 flex items-center justify-center bg-black/0 transition-colors group-hover/img:bg-black/20">
               <Icon name="eye" size="lg" class="text-white opacity-0 drop-shadow-lg transition-opacity group-hover/img:opacity-100" :stroke-width="2" />
             </div>
-            <div class="border-t border-gray-100 px-3 py-1.5 text-xs text-gray-500 dark:border-dark-500 dark:text-gray-300">
-              {{ image.mimeType || 'image/*' }}
+            <div class="flex items-center justify-between gap-2 border-t border-gray-100 px-3 py-1.5 text-xs text-gray-500 dark:border-dark-500 dark:text-gray-300">
+              <span>{{ image.mimeType || 'image/*' }}</span>
+              <a
+                v-if="/^https?:\/\//i.test(image.url)"
+                :href="image.url"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-primary-600 hover:underline dark:text-primary-400"
+                @click.stop
+              >
+                {{ t('mediaAdmin.seedreamTest.openOriginal') }}
+              </a>
             </div>
           </div>
         </div>
@@ -297,6 +365,7 @@
             <img
               :src="previewImageUrl"
               :alt="t('admin.accounts.imageLightboxAlt')"
+              referrerpolicy="no-referrer"
               class="max-h-[90vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
             />
           </div>
@@ -424,6 +493,60 @@ const imageFileInput = ref<HTMLInputElement | null>(null)
 const audioFileInput = ref<HTMLInputElement | null>(null)
 const isOpenAIAccount = computed(() => props.account?.platform === 'openai')
 const isGrokAccount = computed(() => props.account?.platform === 'grok')
+const isSeedreamAccount = computed(() => props.account?.platform === 'seedream')
+const seedreamSizePreset = ref('2K')
+const seedreamCustomSize = ref('2048x2048')
+const seedreamResponseFormat = ref<'url' | 'b64_json'>('url')
+const seedreamOutputFormat = ref<'' | 'jpeg' | 'png'>('')
+const seedreamWatermark = ref<'off' | 'on'>('off')
+const seedreamStreamMode = ref<'off' | 'on'>('off')
+const seedreamSizeOptions = computed(() => [
+  { value: '2K', label: t('mediaAdmin.seedreamTest.sizes.tier2k') },
+  { value: '1K', label: t('mediaAdmin.seedreamTest.sizes.tier1k') },
+  { value: '3K', label: t('mediaAdmin.seedreamTest.sizes.tier3k') },
+  { value: '2048x2048', label: t('mediaAdmin.seedreamTest.sizes.s2048x2048') },
+  { value: '2304x1728', label: t('mediaAdmin.seedreamTest.sizes.s2304x1728') },
+  { value: '1728x2304', label: t('mediaAdmin.seedreamTest.sizes.s1728x2304') },
+  { value: '2496x1664', label: t('mediaAdmin.seedreamTest.sizes.s2496x1664') },
+  { value: '1664x2496', label: t('mediaAdmin.seedreamTest.sizes.s1664x2496') },
+  { value: '2560x1440', label: t('mediaAdmin.seedreamTest.sizes.s2560x1440') },
+  { value: '1440x2560', label: t('mediaAdmin.seedreamTest.sizes.s1440x2560') },
+  { value: '3024x1296', label: t('mediaAdmin.seedreamTest.sizes.s3024x1296') },
+  { value: '1920x1080', label: t('mediaAdmin.seedreamTest.sizes.s1920x1080') },
+  { value: '1536x1024', label: t('mediaAdmin.seedreamTest.sizes.s1536x1024') },
+  { value: '1024x1024', label: t('mediaAdmin.seedreamTest.sizes.s1024x1024') },
+  { value: '1280x720', label: t('mediaAdmin.seedreamTest.sizes.s1280x720') },
+  { value: '3072x3072', label: t('mediaAdmin.seedreamTest.sizes.s3072x3072') },
+  { value: '3840x2160', label: t('mediaAdmin.seedreamTest.sizes.s3840x2160') },
+  { value: 'adaptive', label: t('mediaAdmin.seedreamTest.sizes.adaptive') },
+  { value: 'custom', label: t('mediaAdmin.seedreamTest.sizes.custom') }
+])
+const seedreamResponseFormatOptions = computed(() => [
+  { value: 'url', label: t('mediaAdmin.seedreamTest.responseFormatUrl') },
+  { value: 'b64_json', label: t('mediaAdmin.seedreamTest.responseFormatB64') }
+])
+const seedreamOutputFormatOptions = computed(() => [
+  { value: '', label: t('mediaAdmin.seedreamTest.outputFormatAuto') },
+  { value: 'jpeg', label: 'JPEG' },
+  { value: 'png', label: 'PNG' }
+])
+const seedreamWatermarkOptions = computed(() => [
+  { value: 'off', label: t('mediaAdmin.seedreamTest.watermarkOff') },
+  { value: 'on', label: t('mediaAdmin.seedreamTest.watermarkOn') }
+])
+const seedreamStreamOptions = computed(() => [
+  { value: 'off', label: t('mediaAdmin.seedreamTest.streamOff') },
+  { value: 'on', label: t('mediaAdmin.seedreamTest.streamOn') }
+])
+const seedreamPromptPresets = computed(() => [
+  { key: 'cat', label: t('mediaAdmin.seedreamTest.presets.catLabel'), prompt: t('mediaAdmin.seedreamTest.presets.catPrompt') },
+  { key: 'cyber', label: t('mediaAdmin.seedreamTest.presets.cyberLabel'), prompt: t('mediaAdmin.seedreamTest.presets.cyberPrompt') },
+  { key: 'product', label: t('mediaAdmin.seedreamTest.presets.productLabel'), prompt: t('mediaAdmin.seedreamTest.presets.productPrompt') },
+  { key: 'ink', label: t('mediaAdmin.seedreamTest.presets.inkLabel'), prompt: t('mediaAdmin.seedreamTest.presets.inkPrompt') }
+])
+const effectiveSeedreamSize = computed(() =>
+  seedreamSizePreset.value === 'custom' ? seedreamCustomSize.value.trim() : seedreamSizePreset.value
+)
 const openAITestModeOptions = computed(() => [
   { value: 'default', label: t('admin.accounts.openai.testModeDefault') },
   { value: 'compact', label: t('admin.accounts.openai.testModeCompact') }
@@ -473,7 +596,7 @@ const supportsGrokVideoTest = computed(
 )
 
 const supportsImageTest = computed(
-  () => supportsGeminiImageTest.value || supportsOpenAIImageTest.value || supportsGrokImageTest.value
+  () => supportsGeminiImageTest.value || supportsOpenAIImageTest.value || supportsGrokImageTest.value || isSeedreamAccount.value
 )
 
 // Model select only when the mode needs a model.
@@ -509,7 +632,7 @@ const supportsPromptInput = computed(() => {
 })
 
 const supportsImageUpload = computed(
-  () => isGrokAccount.value && (grokTestMode.value === 'image' || grokTestMode.value === 'video')
+  () => (isGrokAccount.value && (grokTestMode.value === 'image' || grokTestMode.value === 'video')) || isSeedreamAccount.value
 )
 const supportsAudioUpload = computed(() => isGrokAccount.value && grokTestMode.value === 'stt')
 const imageUploadLabel = computed(() =>
@@ -675,6 +798,9 @@ const testModeSummary = computed(() => {
 
 const canStartTest = computed(() => {
   if (status.value === 'connecting') return false
+  if (isSeedreamAccount.value && seedreamSizePreset.value === 'custom' && !seedreamCustomSize.value.trim()) {
+    return false
+  }
   if (isGrokAccount.value) {
     if (
       grokTestMode.value === 'search' ||
@@ -740,10 +866,19 @@ watch(
       testPrompt.value = ''
       testMode.value = 'default'
       grokTestMode.value = 'text'
+      seedreamSizePreset.value = '2K'
+      seedreamCustomSize.value = '2048x2048'
+      seedreamResponseFormat.value = 'url'
+      seedreamOutputFormat.value = ''
+      seedreamWatermark.value = 'off'
+      seedreamStreamMode.value = 'off'
+      clearMediaUploads()
       resetState()
       await loadAvailableModels()
       if (isGrokAccount.value) {
         pickDefaultModelForMode()
+        applyDefaultPromptForMode()
+      } else if (isSeedreamAccount.value) {
         applyDefaultPromptForMode()
       }
     } else {
@@ -772,13 +907,21 @@ const loadAvailableModels = async () => {
       : models
     // Default selection by platform
     if (availableModels.value.length > 0) {
-      if (props.account.platform === 'gemini') {
+      if (isSeedreamAccount.value) {
+        const preferred = availableModels.value.find((m) => m.id.startsWith('doubao-seedream-5-5'))
+        selectedModelId.value = preferred?.id || availableModels.value[0].id
+      } else if (props.account.platform === 'gemini') {
         selectedModelId.value = availableModels.value[0].id
       } else {
         // Try to select Sonnet as default, otherwise use first model
         const sonnetModel = availableModels.value.find((m) => m.id.includes('sonnet'))
         selectedModelId.value = sonnetModel?.id || availableModels.value[0].id
       }
+    } else if (isSeedreamAccount.value) {
+      availableModels.value = [
+        { id: 'doubao-seedream-5-5-261028', display_name: 'doubao-seedream-5-5-261028', type: 'model', created_at: '' }
+      ]
+      selectedModelId.value = 'doubao-seedream-5-5-261028'
     }
   } catch (error) {
     console.error('Failed to load available models:', error)
@@ -850,12 +993,31 @@ const startTest = async () => {
       mode?: string
       image_data_url?: string
       audio_data_url?: string
+      image_size?: string
+      output_format?: string
+      response_format?: string
+      watermark?: boolean
+      stream?: boolean
     } = {
       model_id: showModelSelect.value ? selectedModelId.value : '',
       prompt: supportsPromptInput.value ? testPrompt.value.trim() : ''
     }
     if (isOpenAIAccount.value) {
       requestBody.mode = testMode.value
+    }
+    if (isSeedreamAccount.value) {
+      requestBody.image_size = effectiveSeedreamSize.value || '2K'
+      requestBody.response_format = seedreamResponseFormat.value
+      if (seedreamOutputFormat.value) {
+        requestBody.output_format = seedreamOutputFormat.value
+      }
+      requestBody.watermark = seedreamWatermark.value === 'on'
+      if (seedreamStreamMode.value === 'on') {
+        requestBody.stream = true
+      }
+      if (uploadImageDataURL.value) {
+        requestBody.image_data_url = uploadImageDataURL.value
+      }
     }
     if (isGrokAccount.value) {
       // Always send explicit Grok mode. search/tts/stt/realtime are standalone

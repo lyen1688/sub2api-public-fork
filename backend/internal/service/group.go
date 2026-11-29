@@ -16,12 +16,13 @@ type GroupCodexModelsManifestConfig = domain.GroupCodexModelsManifestConfig
 type ReasoningEffortMapping = domain.ReasoningEffortMapping
 
 type Group struct {
-	ID             int64
-	Name           string
-	Description    string
-	I18n           GroupI18n // 名称与描述的界面语言译文；缺失的语言沿用 Name/Description
-	Platform       string
-	RateMultiplier float64
+	ID                   int64
+	Name                 string
+	Description          string
+	I18n                 GroupI18n // 名称与描述的界面语言译文；缺失的语言沿用 Name/Description
+	Platform             string
+	RateMultiplier       float64
+	ModelRateMultipliers map[string]float64 // 可选按具体模型配置的独立倍率覆盖（未配置回退 RateMultiplier）
 	// 高峰时段倍率：peak_rate_enabled 为 true 且当前时刻处于 [PeakStart, PeakEnd) 时，
 	// token 计费倍率额外乘以 PeakRateMultiplier。详见 PeakMultiplierAt。
 	PeakRateEnabled    bool

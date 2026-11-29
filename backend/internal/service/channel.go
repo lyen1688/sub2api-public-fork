@@ -106,6 +106,8 @@ type ChannelModelPricing struct {
 	ImageInputPrice            *float64            `json:"image_input_price"`
 	ImageOutputPrice           *float64            `json:"image_output_price"`
 	PerRequestPrice            *float64            `json:"per_request_price"`
+	PerInputImagePrice         *float64            `json:"per_input_image_price,omitempty"`
+	FreeInputImageCount        *int                `json:"free_input_image_count,omitempty"`
 	Intervals                  []PricingInterval   `json:"intervals"`
 	TimePricing                *ChannelTimePricing `json:"time_pricing,omitempty"`
 	CreatedAt                  time.Time           `json:"created_at,omitempty"`
@@ -212,7 +214,15 @@ func (p *ChannelModelPricing) GetTierByLabel(label string) *PricingInterval {
 	return nil
 }
 
-// Clone 返回 ChannelModelPricing 的拷贝（切片和映射独立，价格指针字段共享，调用方只读安全）
+func cloneChannelPricingPointer[T any](v *T) *T {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+// Clone 返回 ChannelModelPricing 的拷贝（切片、映射和指针字段独立，调用方读写安全）
 func (p ChannelModelPricing) Clone() ChannelModelPricing {
 	cp := p
 	cp.ReasoningEffortMultipliers = maps.Clone(p.ReasoningEffortMultipliers)
@@ -224,6 +234,20 @@ func (p ChannelModelPricing) Clone() ChannelModelPricing {
 		cp.Intervals = make([]PricingInterval, len(p.Intervals))
 		copy(cp.Intervals, p.Intervals)
 	}
+	cp.InputPrice = cloneChannelPricingPointer(p.InputPrice)
+	cp.OutputPrice = cloneChannelPricingPointer(p.OutputPrice)
+	cp.CacheWritePrice = cloneChannelPricingPointer(p.CacheWritePrice)
+	cp.CacheWrite1hPrice = cloneChannelPricingPointer(p.CacheWrite1hPrice)
+	cp.CacheWrite12hPrice = cloneChannelPricingPointer(p.CacheWrite12hPrice)
+	cp.CacheReadPrice = cloneChannelPricingPointer(p.CacheReadPrice)
+	cp.FastMultiplier = cloneChannelPricingPointer(p.FastMultiplier)
+	cp.FlexMultiplier = cloneChannelPricingPointer(p.FlexMultiplier)
+	cp.UltrafastMultiplier = cloneChannelPricingPointer(p.UltrafastMultiplier)
+	cp.ImageInputPrice = cloneChannelPricingPointer(p.ImageInputPrice)
+	cp.ImageOutputPrice = cloneChannelPricingPointer(p.ImageOutputPrice)
+	cp.PerRequestPrice = cloneChannelPricingPointer(p.PerRequestPrice)
+	cp.PerInputImagePrice = cloneChannelPricingPointer(p.PerInputImagePrice)
+	cp.FreeInputImageCount = cloneChannelPricingPointer(p.FreeInputImageCount)
 	if p.TimePricing != nil {
 		cp.TimePricing = &ChannelTimePricing{
 			Timezone:     p.TimePricing.Timezone,
@@ -366,7 +390,11 @@ func ValidateIntervals(intervals []PricingInterval, mode BillingMode) error {
 		}
 	}
 
-	// per_request / image 模式按 tier_label 匹配，不做 token 区间重叠校验
+	// image 模式若显式配置了像素区间（MinTokens > 0 或 MaxTokens != nil），须校验区间无重叠；
+	// 传统按 tier_label 匹配的 per_request / image / video 区间跳过重叠校验。
+	if mode == BillingModeImage && hasImagePixelIntervals(sorted) {
+		return validateIntervalOverlap(sorted)
+	}
 	if mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo {
 		return nil
 	}

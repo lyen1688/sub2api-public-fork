@@ -30,11 +30,15 @@ type ImageStorageSettings struct {
 	Enabled       bool `json:"enabled"`
 	ReuseBackupS3 bool `json:"reuse_backup_s3"`
 
-	Bucket           string `json:"bucket"` // 留空且复用备份时，沿用备份桶
-	Prefix           string `json:"prefix"`
-	PublicBaseURL    string `json:"public_base_url"`
-	PresignExpiry    int    `json:"presign_expiry_hours"`
-	MaxDownloadBytes int64  `json:"max_download_bytes"`
+	Bucket                string `json:"bucket"` // 留空且复用备份时，沿用备份桶
+	Prefix                string `json:"prefix"`
+	VideoPrefix           string `json:"video_prefix,omitempty"`
+	AudioPrefix           string `json:"audio_prefix,omitempty"`
+	PublicBaseURL         string `json:"public_base_url"`
+	PresignExpiry         int    `json:"presign_expiry_hours"`
+	MaxDownloadBytes      int64  `json:"max_download_bytes"`
+	VideoMaxDownloadBytes int64  `json:"video_max_download_bytes,omitempty"`
+	PreferUpstreamURL     *bool  `json:"prefer_upstream_url,omitempty"`
 
 	// 以下仅在 ReuseBackupS3 为假时使用
 	Endpoint        string `json:"endpoint"`
@@ -120,7 +124,14 @@ func (s *ImageStorageSettingService) resolve() (*ImageResultUploader, bool) {
 		logger.L().Error("image_storage.client_build_failed; async image tasks stay disabled", zap.Error(err))
 		return nil, false
 	}
-	s.uploader = NewImageResultUploader(storage, cfg.Prefix, cfg.MaxDownloadByte, nil)
+	uploader := NewImageResultUploader(storage, cfg.Prefix, cfg.MaxDownloadByte, nil)
+	uploader.ConfigureMediaPrefixes(cfg.VideoPrefix, cfg.AudioPrefix, cfg.VideoMaxDownloadBytes)
+	preferUpstream := true
+	if cfg.PreferUpstreamURL != nil {
+		preferUpstream = *cfg.PreferUpstreamURL
+	}
+	uploader.SetPreferUpstreamURL(preferUpstream)
+	s.uploader = uploader
 	s.enabled = true
 	return s.uploader, true
 }
@@ -239,17 +250,21 @@ func (s *ImageStorageSettingService) effectiveConfig(ctx context.Context) (*conf
 
 func (s *ImageStorageSettingService) toImageStorageConfig(ctx context.Context, in *ImageStorageSettings) (*config.ImageStorageConfig, error) {
 	cfg := &config.ImageStorageConfig{
-		Enabled:         in.Enabled,
-		Bucket:          in.Bucket,
-		Prefix:          in.Prefix,
-		PublicBaseURL:   in.PublicBaseURL,
-		PresignExpiry:   in.PresignExpiry,
-		MaxDownloadByte: in.MaxDownloadBytes,
-		Endpoint:        in.Endpoint,
-		Region:          in.Region,
-		AccessKeyID:     in.AccessKeyID,
-		SecretAccessKey: in.SecretAccessKey,
-		ForcePathStyle:  in.ForcePathStyle,
+		Enabled:               in.Enabled,
+		Bucket:                in.Bucket,
+		Prefix:                in.Prefix,
+		VideoPrefix:           in.VideoPrefix,
+		AudioPrefix:           in.AudioPrefix,
+		PublicBaseURL:         in.PublicBaseURL,
+		PresignExpiry:         in.PresignExpiry,
+		MaxDownloadByte:       in.MaxDownloadBytes,
+		VideoMaxDownloadBytes: in.VideoMaxDownloadBytes,
+		PreferUpstreamURL:     in.PreferUpstreamURL,
+		Endpoint:              in.Endpoint,
+		Region:                in.Region,
+		AccessKeyID:           in.AccessKeyID,
+		SecretAccessKey:       in.SecretAccessKey,
+		ForcePathStyle:        in.ForcePathStyle,
 	}
 
 	if in.ReuseBackupS3 {
@@ -305,19 +320,29 @@ func (s *ImageStorageSettingService) load(ctx context.Context) (*ImageStorageSet
 }
 
 func settingsFromConfig(cfg config.ImageStorageConfig) *ImageStorageSettings {
-	return &ImageStorageSettings{
-		Enabled:          cfg.Enabled,
-		Bucket:           cfg.Bucket,
-		Prefix:           cfg.Prefix,
-		PublicBaseURL:    cfg.PublicBaseURL,
-		PresignExpiry:    cfg.PresignExpiry,
-		MaxDownloadBytes: cfg.MaxDownloadByte,
-		Endpoint:         cfg.Endpoint,
-		Region:           cfg.Region,
-		AccessKeyID:      cfg.AccessKeyID,
-		SecretAccessKey:  cfg.SecretAccessKey,
-		ForcePathStyle:   cfg.ForcePathStyle,
+	preferUpstream := true
+	if cfg.PreferUpstreamURL != nil {
+		preferUpstream = *cfg.PreferUpstreamURL
 	}
+	out := &ImageStorageSettings{
+		Enabled:               cfg.Enabled,
+		Bucket:                cfg.Bucket,
+		Prefix:                cfg.Prefix,
+		VideoPrefix:           cfg.VideoPrefix,
+		AudioPrefix:           cfg.AudioPrefix,
+		PublicBaseURL:         cfg.PublicBaseURL,
+		PresignExpiry:         cfg.PresignExpiry,
+		MaxDownloadBytes:      cfg.MaxDownloadByte,
+		VideoMaxDownloadBytes: cfg.VideoMaxDownloadBytes,
+		PreferUpstreamURL:     &preferUpstream,
+		Endpoint:              cfg.Endpoint,
+		Region:                cfg.Region,
+		AccessKeyID:           cfg.AccessKeyID,
+		SecretAccessKey:       cfg.SecretAccessKey,
+		ForcePathStyle:        cfg.ForcePathStyle,
+	}
+	normalizeImageStorageSettings(out)
+	return out
 }
 
 func normalizeImageStorageSettings(in *ImageStorageSettings) {
@@ -328,12 +353,12 @@ func normalizeImageStorageSettings(in *ImageStorageSettings) {
 	in.SecretAccessKey = strings.TrimSpace(in.SecretAccessKey)
 	in.PublicBaseURL = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(in.PublicBaseURL), "/"))
 
-	in.Prefix = strings.TrimSpace(in.Prefix)
-	if in.Prefix == "" {
-		in.Prefix = "images/"
-	}
-	if !strings.HasSuffix(in.Prefix, "/") {
-		in.Prefix += "/"
+	in.Prefix = normalizeStoragePrefix(in.Prefix, "images/")
+	in.VideoPrefix = normalizeStoragePrefix(in.VideoPrefix, "videos/")
+	in.AudioPrefix = normalizeStoragePrefix(in.AudioPrefix, "audio/")
+	if in.PreferUpstreamURL == nil {
+		v := true
+		in.PreferUpstreamURL = &v
 	}
 	if in.Region == "" {
 		in.Region = "auto"
@@ -343,5 +368,46 @@ func normalizeImageStorageSettings(in *ImageStorageSettings) {
 	}
 	if in.MaxDownloadBytes <= 0 {
 		in.MaxDownloadBytes = defaultImageMaxDownloadBytes
+	} else if in.MaxDownloadBytes > maxAllowedImageDownloadBytes {
+		in.MaxDownloadBytes = maxAllowedImageDownloadBytes
 	}
+	if in.VideoMaxDownloadBytes <= 0 {
+		in.VideoMaxDownloadBytes = defaultVideoMaxDownloadBytes
+	} else if in.VideoMaxDownloadBytes > maxAllowedVideoDownloadBytes {
+		in.VideoMaxDownloadBytes = maxAllowedVideoDownloadBytes
+	}
+}
+
+const (
+	maxAllowedImageDownloadBytes int64 = 128 << 20 // 128 MiB 硬上限，防 OOM 与 limit+1 溢出
+	maxAllowedVideoDownloadBytes int64 = 1 << 30   // 1 GiB 硬上限
+)
+
+// normalizeStoragePrefix 归一化对象存储前缀并拦截路径穿越（. / .. / \ / 控制字符 / 前导斜杠）。
+func normalizeStoragePrefix(raw, fallback string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.ContainsAny(p, "\\\r\n\t\x00") {
+		p = fallback
+	}
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	clean := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		if seg == "." || seg == ".." {
+			clean = nil
+			break
+		}
+		clean = append(clean, seg)
+	}
+	if len(clean) == 0 {
+		fb := strings.Trim(strings.TrimSpace(fallback), "/")
+		if fb == "" {
+			return "images/"
+		}
+		return fb + "/"
+	}
+	return strings.Join(clean, "/") + "/"
 }

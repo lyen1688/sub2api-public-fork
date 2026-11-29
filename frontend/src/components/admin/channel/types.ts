@@ -37,6 +37,8 @@ export interface PricingFormEntry {
   image_input_price: number | string | null
   image_output_price: number | string | null
   per_request_price: number | string | null
+  per_input_image_price?: number | string | null
+  free_input_image_count?: number | string | null
   intervals: IntervalFormEntry[]
   time_pricing: TimePricingFormEntry
 }
@@ -326,8 +328,11 @@ export function validateIntervals(
     if (err) return err
   }
 
-  // per_request / image 模式按 tier_label 匹配，不做 token 区间重叠校验
-  if (mode !== 'token') return null
+  // image 模式若配置了像素区间（min_tokens > 0 或 max_tokens != null），须执行重叠校验；
+  // 传统按 tier_label 匹配的 per_request / image / video 区间跳过重叠校验。
+  const hasImagePixelIntervals =
+    mode === 'image' && sorted.some((iv) => iv.min_tokens > 0 || iv.max_tokens !== null)
+  if (mode !== 'token' && !hasImagePixelIntervals) return null
   return checkIntervalOverlap(sorted, t)
 }
 

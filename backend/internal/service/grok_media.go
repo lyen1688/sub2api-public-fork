@@ -118,6 +118,10 @@ func (r GrokMediaRequestInfo) ModerationBody() []byte {
 	return body
 }
 
+func (r GrokMediaRequestInfo) InputImageCount() int {
+	return len(r.InputImageURLs) + len(r.Uploads)
+}
+
 func (e GrokMediaEndpoint) httpMethod() string {
 	if e.IsVideoLookupRequest() {
 		return http.MethodGet
@@ -798,6 +802,7 @@ func (s *OpenAIGatewayService) ForwardGrokMedia(
 		Duration:             time.Since(startTime),
 		ImageEndpoint:        usage.ImageCount > 0,
 		ImageCount:           usage.ImageCount,
+		ImageInputCount:      requestInfo.InputImageCount(),
 		ImageSize:            usage.ImageSize,
 		ImageInputSize:       usage.ImageInputSize,
 		ImageOutputSizes:     usage.ImageOutputSizes,
@@ -1227,6 +1232,12 @@ func grokMediaUsageFromResponse(endpoint GrokMediaEndpoint, requestInfo GrokMedi
 		meta.ImageSize = requestInfo.SizeTier
 		meta.ImageInputSize = requestInfo.Size
 		meta.ImageOutputSizes = collectOpenAIResponseImageOutputSizesFromJSONBytes(responseBody)
+		if requestInfo.SizeTier == ImageBillingSize4K && len(meta.ImageOutputSizes) > 0 {
+			// 发往 xAI 上游时 4K 请求已兼容映射为 resolution="2k"；若响应回传 2K 像素尺寸，不得把客户端请求的 4K 档降回 2K 计费。
+			if resolved := ResolveImageBillingSize(meta.ImageInputSize, meta.ImageOutputSizes); resolved.BillingSize != ImageBillingSize4K {
+				meta.ImageOutputSizes = nil
+			}
+		}
 	case GrokMediaEndpointVideosGenerations, GrokMediaEndpointVideosEdits, GrokMediaEndpointVideosExtensions:
 		// Async video: capture request_id + create-time pricing params only.
 		// Billable VideoCount is set later when status polling observes video.url.

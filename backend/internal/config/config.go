@@ -313,17 +313,21 @@ type BatchImageConfig struct {
 // Enabled 同时作为异步图片任务功能的总开关：未启用或未配置完整凭证时，
 // 异步生图接口整体禁用，避免把上游返回的大 base64 结果塞进 Redis。
 type ImageStorageConfig struct {
-	Enabled         bool   `mapstructure:"enabled"`
-	Endpoint        string `mapstructure:"endpoint"` // e.g. https://<account_id>.r2.cloudflarestorage.com
-	Region          string `mapstructure:"region"`   // R2 用 "auto"
-	Bucket          string `mapstructure:"bucket"`
-	AccessKeyID     string `mapstructure:"access_key_id"`
-	SecretAccessKey string `mapstructure:"secret_access_key"`
-	Prefix          string `mapstructure:"prefix"`               // S3 key 前缀，如 "images/"
-	ForcePathStyle  bool   `mapstructure:"force_path_style"`     // MinIO/路径风格桶
-	PublicBaseURL   string `mapstructure:"public_base_url"`      // 配了则返回 public_base_url/key 直链；否则 presigned
-	PresignExpiry   int    `mapstructure:"presign_expiry_hours"` // public_base_url 为空时的 presigned 过期时长(小时)
-	MaxDownloadByte int64  `mapstructure:"max_download_bytes"`   // 下载上游 url 图片的字节上限
+	Enabled               bool   `mapstructure:"enabled"`
+	Endpoint              string `mapstructure:"endpoint"` // e.g. https://<account_id>.r2.cloudflarestorage.com
+	Region                string `mapstructure:"region"`   // R2 用 "auto"
+	Bucket                string `mapstructure:"bucket"`
+	AccessKeyID           string `mapstructure:"access_key_id"`
+	SecretAccessKey       string `mapstructure:"secret_access_key"`
+	Prefix                string `mapstructure:"prefix"`                   // S3 key 前缀，如 "images/"
+	VideoPrefix           string `mapstructure:"video_prefix"`             // 视频 S3 key 前缀，默认 "videos/"
+	AudioPrefix           string `mapstructure:"audio_prefix"`             // 预留语音 S3 key 前缀，默认 "audio/"
+	ForcePathStyle        bool   `mapstructure:"force_path_style"`         // MinIO/路径风格桶
+	PublicBaseURL         string `mapstructure:"public_base_url"`          // 配了则返回 public_base_url/key 直链；否则 presigned
+	PresignExpiry         int    `mapstructure:"presign_expiry_hours"`     // public_base_url 为空时的 presigned 过期时长(小时)
+	MaxDownloadByte       int64  `mapstructure:"max_download_bytes"`       // 下载上游 url 图片的字节上限
+	VideoMaxDownloadBytes int64  `mapstructure:"video_max_download_bytes"` // 下载上游视频的字节上限（默认 256MiB）
+	PreferUpstreamURL     *bool  `mapstructure:"prefer_upstream_url"`      // 为 true（默认）时上游已返回合法 URL 直接透传不转存 R2
 }
 
 // IsConfigured 检查对象存储必要字段是否已配置
@@ -2388,9 +2392,13 @@ func setDefaults() {
 	viper.SetDefault("image_storage.enabled", false)
 	viper.SetDefault("image_storage.region", "auto")
 	viper.SetDefault("image_storage.prefix", "images/")
+	viper.SetDefault("image_storage.video_prefix", "videos/")
+	viper.SetDefault("image_storage.audio_prefix", "audio/")
 	viper.SetDefault("image_storage.force_path_style", false)
 	viper.SetDefault("image_storage.presign_expiry_hours", 24)
 	viper.SetDefault("image_storage.max_download_bytes", 33554432)
+	viper.SetDefault("image_storage.video_max_download_bytes", 268435456)
+	viper.SetDefault("image_storage.prefer_upstream_url", true)
 	// Registered with empty defaults so AutomaticEnv can reach them: viper only
 	// decodes keys present in AllKeys(), so a credential that is supplied purely
 	// via IMAGE_STORAGE_* and never appears in config.yaml would be dropped and

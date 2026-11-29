@@ -57,6 +57,8 @@ export interface ChannelModelPricing {
   image_input_price: number | null
   image_output_price: number | null
   per_request_price: number | null
+  per_input_image_price?: number | null
+  free_input_image_count?: number | null
   intervals: PricingInterval[]
   time_pricing: ChannelTimePricing | null
 }

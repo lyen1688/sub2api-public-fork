@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -9,6 +11,38 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+type cleanupDrainCreationRepo struct {
+	mu      sync.Mutex
+	created int
+}
+
+func (r *cleanupDrainCreationRepo) Create(_ context.Context, _ *service.MediaCreationRecord) error {
+	r.mu.Lock()
+	r.created++
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *cleanupDrainCreationRepo) UpdateByTaskID(_ context.Context, _ service.MediaCreationUpdatePatch) error {
+	return nil
+}
+
+func (r *cleanupDrainCreationRepo) ListByUser(_ context.Context, _ service.MediaCreationListFilter) (*service.MediaCreationListResult, error) {
+	return &service.MediaCreationListResult{}, nil
+}
+
+func (r *cleanupDrainCreationRepo) GetByIDForUser(_ context.Context, _, _ int64) (*service.MediaCreationRecord, error) {
+	return nil, service.ErrMediaCreationNotFound
+}
+
+func (r *cleanupDrainCreationRepo) DeleteByIDForUser(_ context.Context, _, _ int64) error {
+	return service.ErrMediaCreationNotFound
+}
+
+func (r *cleanupDrainCreationRepo) DeleteOlderThan(_ context.Context, _ time.Time, _ int) (int64, error) {
+	return 0, nil
+}
 
 func TestProvideServiceBuildInfo(t *testing.T) {
 	in := handler.BuildInfo{
@@ -50,6 +84,16 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 	idempotencyCleanupSvc := service.NewIdempotencyCleanupService(nil, cfg)
 	schedulerSnapshotSvc := service.NewSchedulerSnapshotService(nil, nil, nil, nil, cfg)
 	opsSystemLogSinkSvc := service.NewOpsSystemLogSink(nil)
+	creationRepo := &cleanupDrainCreationRepo{}
+	mediaCreationSvc := service.NewMediaCreationService(creationRepo)
+	mediaCreationSvc.EnqueueCreate(&service.MediaCreationRecord{
+		UserID:         1,
+		Platform:       service.PlatformSeedream,
+		MediaType:      "image",
+		Mode:           "sync",
+		RequestedModel: service.SeedreamDefaultModelID,
+		Status:         service.MediaCreationStatusSucceeded,
+	})
 
 	cleanup := provideCleanup(
 		nil, // entClient
@@ -89,24 +133,29 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		openAIOAuthSvc,
 		geminiOAuthSvc,
 		antigravityOAuthSvc,
-		nil, // grokOAuth
-		nil, // openAIGateway
-		nil, // scheduledTestRunner
-		nil, // backupSvc
-		nil, // paymentOrderExpiry
-		nil, // channelMonitorRunner
-		nil, // channelMonitorV2Aggregator
-		nil, // quotaFlusher
-		nil, // upstreamBillingProbe
-		nil, // ollamaCloudUsage
-		nil, // opencodeGoUsage
-		nil, // auditLog
-		nil, // openAIAutoReset
-		nil, // promptAudit
-		nil, // pluginManager
+		nil,              // grokOAuth
+		nil,              // openAIGateway
+		nil,              // scheduledTestRunner
+		nil,              // backupSvc
+		nil,              // paymentOrderExpiry
+		nil,              // channelMonitorRunner
+		nil,              // channelMonitorV2Aggregator
+		nil,              // quotaFlusher
+		nil,              // upstreamBillingProbe
+		nil,              // ollamaCloudUsage
+		nil,              // opencodeGoUsage
+		nil,              // auditLog
+		mediaCreationSvc, // mediaCreation
+		nil,              // openAIAutoReset
+		nil,              // promptAudit
+		nil,              // pluginManager
 	)
 
 	require.NotPanics(t, func() {
 		cleanup()
 	})
+	creationRepo.mu.Lock()
+	created := creationRepo.created
+	creationRepo.mu.Unlock()
+	require.Equal(t, 1, created, "应用退出清理必须停止并排空 MediaCreationService 待写记录")
 }

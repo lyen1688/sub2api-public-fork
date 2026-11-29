@@ -1,19 +1,22 @@
+import { platformCategoryOf } from "@/constants/platformCatalog";
+
 export const imagePricingPlatforms = new Set([
   "antigravity",
   "composite",
   "gemini",
   "grok",
   "openai",
+  "seedream",
 ]);
 
 export const supportsImagePricingPlatform = (platform: string): boolean =>
-  imagePricingPlatforms.has(platform);
+  imagePricingPlatforms.has(platform) || platformCategoryOf(platform) === "image";
 
-// 与后端 DefaultAllowImageGenerationForPlatform 一致：这些平台新建分组默认允许生图。
-const imageGenerationDefaultPlatforms = new Set(["antigravity", "gemini", "grok"]);
+// 与后端 DefaultAllowImageGenerationForPlatform 一致：这些平台及图片类目平台新建分组默认允许生图。
+const imageGenerationDefaultPlatforms = new Set(["antigravity", "gemini", "grok", "seedream"]);
 
 export const defaultAllowImageGenerationForPlatform = (platform: string): boolean =>
-  imageGenerationDefaultPlatforms.has(platform);
+  imageGenerationDefaultPlatforms.has(platform) || platformCategoryOf(platform) === "image";
 
 export const supportsVideoPricingPlatform = (platform: string): boolean =>
   platform === "grok";
@@ -43,6 +46,11 @@ const defaultImagePricePlaceholders: Record<
     image_price_1k: "0.02",
     image_price_2k: "0.02",
     image_price_4k: "0.02",
+  },
+  seedream: {
+    image_price_1k: "0.13",
+    image_price_2k: "0.23",
+    image_price_4k: "0.52",
   },
 };
 

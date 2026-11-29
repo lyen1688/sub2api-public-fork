@@ -6,24 +6,9 @@ import (
 	"time"
 )
 
-// resolveAccountStatsCost 计算账号统计定价费用。
+// resolveAccountStatsCostWithImageDetails 计算账号统计定价费用。
 // 返回 nil 表示不覆盖，使用默认公式（total_cost × account_rate_multiplier）。
-//
-// 优先级（先命中为准）：
-//  1. 自定义规则（始终尝试，不依赖 ApplyPricingToAccountStats 开关）
-//  2. ApplyPricingToAccountStats 启用时，直接使用本次请求的客户计费（倍率前的 totalCost）
-//  3. 模型定价文件（LiteLLM）中上游模型的默认价格
-//  4. nil → 走默认公式（total_cost × account_rate_multiplier）
-//
-// upstreamModel 是最终发往上游的模型 ID。
-// totalCost 是本次请求的客户计费（倍率前），用于优先级 2。
-// serviceTier 是最终参与用户计费的 OpenAI 服务层级，用于优先级 3。
-// pricingAt 与本次客户计费使用同一时刻，避免跨峰谷请求的成本与售价错位。
-// longContextPricingEnabled 表示上游是否对本次请求收取长上下文费率，用于优先级 3；
-// 由 accountStatsLongContextPricingEnabled 按账号开关得出，不受分组售价开关影响。
-// upstreamPriceFactor 是上游按实际请求端点计价的倍数（见 ForwardResult.UpstreamPriceMultiplier），用于优先级 3。
-// reasoningEffort 是最终转发等级；按账号统计定价中配置的等级倍率计费。
-func resolveAccountStatsCost(
+func resolveAccountStatsCostWithImageDetails(
 	ctx context.Context,
 	channelService *ChannelService,
 	billingService *BillingService,
@@ -32,6 +17,9 @@ func resolveAccountStatsCost(
 	upstreamModel string,
 	tokens UsageTokens,
 	requestCount int,
+	inputImageCount int,
+	imageSize string,
+	outputImageSizes []string,
 	totalCost float64,
 	serviceTier string,
 	pricingAt time.Time,
@@ -54,7 +42,7 @@ func resolveAccountStatsCost(
 	platform := channelService.GetGroupPlatform(ctx, groupID)
 
 	// 优先级 1：自定义规则（始终尝试）
-	if cost := tryCustomRules(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, reasoningEffort); cost != nil {
+	if cost := tryCustomRulesWithImageDetails(channel, accountID, groupID, platform, upstreamModel, tokens, requestCount, inputImageCount, imageSize, outputImageSizes, reasoningEffort); cost != nil {
 		return cost
 	}
 
@@ -110,10 +98,11 @@ func tryModelFilePricing(billingService *BillingService, model string, tokens Us
 	return &breakdown.TotalCost
 }
 
-// tryCustomRules 遍历自定义规则，按数组顺序先命中为准。
-func tryCustomRules(
+// tryCustomRulesWithImageDetails 遍历自定义规则，按数组顺序先命中为准。
+func tryCustomRulesWithImageDetails(
 	channel *Channel, accountID, groupID int64,
-	platform, model string, tokens UsageTokens, requestCount int,
+	platform, model string, tokens UsageTokens, requestCount int, inputImageCount int,
+	imageSize string, outputImageSizes []string,
 	reasoningEfforts ...string,
 ) *float64 {
 	reasoningEffort := ""
@@ -129,7 +118,7 @@ func tryCustomRules(
 		if pricing == nil {
 			continue // 规则匹配但模型不在规则定价中，继续下一条
 		}
-		cost := calculateStatsCost(pricing, tokens, requestCount)
+		cost := calculateStatsCostWithImageDetails(pricing, tokens, requestCount, inputImageCount, imageSize, outputImageSizes)
 		if cost != nil {
 			*cost *= reasoningEffortBillingMultiplier(reasoningEffort, pricing.ReasoningEffortMultipliers)
 		}
@@ -193,33 +182,73 @@ func findPricingForModel(pricingList []ChannelModelPricing, platform, modelLower
 	return nil
 }
 
-// isPlatformMatch 判断平台是否匹配（空平台视为不限平台）。
+// isPlatformMatch 判断平台是否匹配（空平台或组合分组 composite 视为不限平台）。
 func isPlatformMatch(queryPlatform, pricingPlatform string) bool {
-	if queryPlatform == "" || pricingPlatform == "" {
+	if queryPlatform == "" || pricingPlatform == "" || queryPlatform == PlatformComposite {
 		return true
 	}
 	return queryPlatform == pricingPlatform
 }
 
-// calculateStatsCost 使用给定的定价计算费用（不含任何倍率，原始费用）。
-func calculateStatsCost(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int) *float64 {
+// calculateStatsCostWithImageDetails 使用给定的定价计算费用（不含任何倍率，原始费用）。
+func calculateStatsCostWithImageDetails(pricing *ChannelModelPricing, tokens UsageTokens, requestCount int, inputImageCount int, imageSize string, outputImageSizes []string) *float64 {
 	if pricing == nil {
 		return nil
 	}
 	switch pricing.BillingMode {
 	case BillingModePerRequest, BillingModeImage, BillingModeVideo:
-		return calculatePerRequestStatsCost(pricing, requestCount)
+		return calculatePerRequestStatsCostWithImageDetails(pricing, requestCount, inputImageCount, imageSize, outputImageSizes)
 	default:
 		return calculateTokenStatsCost(pricing, tokens)
 	}
 }
 
-// calculatePerRequestStatsCost 按次/图片计费。
-func calculatePerRequestStatsCost(pricing *ChannelModelPricing, requestCount int) *float64 {
-	if pricing.PerRequestPrice == nil || *pricing.PerRequestPrice <= 0 {
+// calculatePerRequestStatsCostWithImageDetails 按次/图片计费（图片模式支持像素区间/多图层与输入参考图费用叠加）。
+func calculatePerRequestStatsCostWithImageDetails(pricing *ChannelModelPricing, requestCount int, inputImageCount int, imageSize string, outputImageSizes []string) *float64 {
+	fallbackPrice := 0.0
+	if pricing.PerRequestPrice != nil && *pricing.PerRequestPrice > 0 {
+		fallbackPrice = *pricing.PerRequestPrice
+	}
+	var outputCost float64
+	if requestCount > 0 {
+		if pricing.BillingMode == BillingModeImage && len(pricing.Intervals) > 0 {
+			resolved := &ResolvedPricing{
+				Mode:                   BillingModeImage,
+				DefaultPerRequestPrice: fallbackPrice,
+				RequestTiers:           filterValidIntervals(pricing.Intervals),
+				PerInputImagePrice:     pricing.PerInputImagePrice,
+				FreeInputImageCount:    pricing.FreeInputImageCount,
+				channelPricing:         pricing,
+			}
+			bd := calculateTwoStageImageCost(resolved, CostInput{
+				SizeTier:         imageSize,
+				InputImageCount:  inputImageCount,
+				OutputImageSizes: outputImageSizes,
+				RateMultiplier:   1.0,
+				Resolver:         &ModelPricingResolver{},
+			}, fallbackPrice, float64(requestCount))
+			if bd == nil || bd.TotalCost <= 0 {
+				return nil
+			}
+			cost := bd.TotalCost
+			return &cost
+		}
+		outputCost = fallbackPrice * float64(requestCount)
+	}
+	var inputCost float64
+	if pricing.BillingMode == BillingModeImage && pricing.PerInputImagePrice != nil && *pricing.PerInputImagePrice > 0 && inputImageCount > 0 {
+		freeCount := 0
+		if pricing.FreeInputImageCount != nil && *pricing.FreeInputImageCount > 0 {
+			freeCount = *pricing.FreeInputImageCount
+		}
+		if billable := inputImageCount - freeCount; billable > 0 {
+			inputCost = float64(billable) * (*pricing.PerInputImagePrice)
+		}
+	}
+	cost := outputCost + inputCost
+	if cost <= 0 {
 		return nil
 	}
-	cost := *pricing.PerRequestPrice * float64(requestCount)
 	return &cost
 }
 
@@ -270,10 +299,8 @@ func calculateTokenStatsCost(pricing *ChannelModelPricing, tokens UsageTokens) *
 	return &cost
 }
 
-// applyAccountStatsCost resolves the account stats cost for a usage log entry.
-// It resolves the upstream model (falling back to the requested model) and calls
-// the 4-level priority chain via resolveAccountStatsCost.
-func applyAccountStatsCost(
+// applyAccountStatsCostWithImageDetails resolves the account stats cost for a usage log entry.
+func applyAccountStatsCostWithImageDetails(
 	ctx context.Context,
 	usageLog *UsageLog,
 	cs *ChannelService, bs *BillingService,
@@ -284,26 +311,46 @@ func applyAccountStatsCost(
 	pricingAt time.Time,
 	longContextPricingEnabled bool,
 	upstreamPriceFactor float64,
+	reasoningEffort string,
+	imageInputCount int,
+	imageSize string,
+	outputImageSizes []string,
 ) {
-	model := upstreamModel
-	if model == "" {
-		model = requestedModel
-	}
 	requestCount := 1
 	if usageLog != nil && usageLog.ImageCount > 0 {
 		requestCount = usageLog.ImageCount
 	}
 	serviceTier := ""
-	reasoningEffort := ""
 	if usageLog != nil && usageLog.ServiceTier != nil {
 		serviceTier = *usageLog.ServiceTier
 	}
-	if usageLog != nil && usageLog.ReasoningEffort != nil {
+	if reasoningEffort == "" && usageLog != nil && usageLog.ReasoningEffort != nil {
 		reasoningEffort = *usageLog.ReasoningEffort
 	}
-	usageLog.AccountStatsCost = resolveAccountStatsCost(
-		ctx, cs, bs, accountID, groupID, model, tokens, requestCount, totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
-	)
+	rawCandidates := []string{upstreamModel, requestedModel}
+	if usageLog != nil {
+		rawCandidates = append(rawCandidates, usageLog.Model, usageLog.RequestedModel)
+	}
+	seen := make(map[string]struct{}, len(rawCandidates))
+	for _, raw := range rawCandidates {
+		cand := strings.TrimSpace(raw)
+		if cand == "" {
+			continue
+		}
+		key := strings.ToLower(cand)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		if cost := resolveAccountStatsCostWithImageDetails(
+			ctx, cs, bs, accountID, groupID, cand, tokens, requestCount, imageInputCount, imageSize, outputImageSizes,
+			totalCost, serviceTier, pricingAt, longContextPricingEnabled, upstreamPriceFactor, reasoningEffort,
+		); cost != nil {
+			usageLog.AccountStatsCost = cost
+			return
+		}
+	}
+	usageLog.AccountStatsCost = nil
 }
 
 // accountStatsLongContextPricingEnabled 判断账号统计成本是否计入长上下文阶梯。

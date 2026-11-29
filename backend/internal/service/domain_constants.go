@@ -52,7 +52,13 @@ const (
 	PlatformTypeSafe    = domain.PlatformTypeSafe
 	PlatformCommandCode = domain.PlatformCommandCode
 	PlatformCline       = domain.PlatformCline
+	PlatformSeedream    = domain.PlatformSeedream
 	PlatformComposite   = domain.PlatformComposite
+	// PlatformCategory 常量别名，便于 service 层直接引用。
+	PlatformCategoryText  = domain.PlatformCategoryText
+	PlatformCategoryImage = domain.PlatformCategoryImage
+	PlatformCategoryVideo = domain.PlatformCategoryVideo
+	PlatformCategoryAudio = domain.PlatformCategoryAudio
 	// PlatformKiro is retained for unsupported-platform threshold tests and legacy
 	// account rows. Scheduling-threshold evaluation never pauses kiro accounts.
 	PlatformKiro = "kiro"
@@ -92,6 +98,8 @@ const (
 	DefaultCommandCodeBaseURL = "https://api.commandcode.ai/provider/v1"
 	// Cline API：只提供 Chat Completions（{base}/chat/completions）与模型列表。
 	DefaultClineBaseURL = "https://api.cline.bot/api/v1"
+	// Seedream（火山方舟图像创作）：默认走北京区 v3 API 基址。
+	DefaultSeedreamBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
 )
 
 // 国产供应商 Anthropic 协议端点的默认 base_url（上游路径为 {base}/v1/messages）。

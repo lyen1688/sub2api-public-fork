@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 )
 
 const (
@@ -87,7 +89,14 @@ func isGrokOAuthAccount(account *Account) bool {
 }
 
 func isOpenAIAccount(account *Account) bool {
-	return account != nil && (account.Platform == PlatformOpenAI || account.Platform == PlatformGrok)
+	if account == nil {
+		return false
+	}
+	if account.Platform == PlatformOpenAI || account.Platform == PlatformGrok || domain.IsMediaPlatform(account.Platform) {
+		return true
+	}
+	_, isMedia := LookupMediaProvider(account.Platform)
+	return isMedia
 }
 
 // handleOpenAIAccountUpstreamError expects canonicalModel to be the model used

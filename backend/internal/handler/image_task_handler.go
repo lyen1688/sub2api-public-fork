@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -20,15 +21,36 @@ import (
 	"go.uber.org/zap"
 )
 
+type asyncImageEstimateInput struct {
+	model           string
+	originalModel   string
+	sizeTier        string
+	imageCount      int
+	inputImageCount int
+	bodyBytes       int
+}
+
+type asyncImageEstimateFunc func(context.Context, *service.APIKey, asyncImageEstimateInput) (float64, error)
+
 type AsyncImageHandler struct {
-	tasks   *service.ImageTaskService
-	openAI  *OpenAIGatewayHandler
-	execute func(platform string, c *gin.Context)
+	tasks           *service.ImageTaskService
+	openAI          *OpenAIGatewayHandler
+	creationService *service.MediaCreationService
+	execute         func(platform string, c *gin.Context)
+	estimateCost    asyncImageEstimateFunc
+}
+
+// SetCreationService 注入媒体创作记录异步服务。
+func (h *AsyncImageHandler) SetCreationService(svc *service.MediaCreationService) {
+	if h != nil {
+		h.creationService = svc
+	}
 }
 
 func NewAsyncImageHandler(tasks *service.ImageTaskService, openAI *OpenAIGatewayHandler) *AsyncImageHandler {
 	h := &AsyncImageHandler{tasks: tasks, openAI: openAI}
 	h.execute = h.executeWithGateway
+	h.estimateCost = h.estimateRequestCost
 	return h
 }
 
@@ -58,11 +80,8 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		imageTaskError(c, service.ErrImageTaskForbidden)
 		return
 	}
-	platform := ""
-	if apiKey.Group != nil {
-		platform = apiKey.Group.Platform
-	}
-	if platform != service.PlatformOpenAI && platform != service.PlatformGrok {
+	platform := effectiveAPIKeyPlatform(c, apiKey)
+	if platform != service.PlatformOpenAI && platform != service.PlatformGrok && platform != service.PlatformSeedream {
 		imageTaskJSONError(c, http.StatusNotFound, "not_found_error", "Images API is not supported for this platform")
 		return
 	}
@@ -93,15 +112,58 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", "streaming image requests cannot be submitted as asynchronous tasks")
 		return
 	}
-	if err := h.validateRequest(c, platform, body); err != nil {
+	parsedReq, err := h.parseSubmitRequest(c, platform, body)
+	if err != nil {
 		imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, platform, body) {
+	clientReqModel := clientRequestedModel(c, parsedReq.model)
+	parsedReq.estimate.originalModel = clientReqModel
+	modBody := parsedReq.moderationBody
+	parsedReq.moderationBody = nil // 审计后立即释放全量参考图缓冲
+	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, parsedReq.model, modBody) {
 		return
 	}
 
-	taskCtx, recorder, cancel, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
+	// 在返回 202 前将异步任务纳入共享的 billing:inflight:* 在途余额预留池，
+	// 使同步与异步生图请求双向感知彼此在途占用的余额，避免并发透支。
+	var inflightRes *service.InflightReservation
+	releaseInflightOnError := true
+	defer func() {
+		if releaseInflightOnError && inflightRes != nil {
+			inflightRes.Release()
+		}
+	}()
+	if h.requiresBalanceAdmission(apiKey) && h.openAI != nil && h.openAI.billingCacheService != nil && h.openAI.billingCacheService.InflightReservationEnabled() {
+		estimateFn := h.estimateCost
+		if estimateFn == nil {
+			estimateFn = h.estimateRequestCost
+		}
+		estimatedCost, estErr := estimateFn(c.Request.Context(), apiKey, parsedReq.estimate)
+		if estErr != nil {
+			imageTaskError(c, service.ErrImageTaskEstimateUnavailable.WithCause(estErr))
+			return
+		}
+		if estimatedCost > 0 {
+			subscription, _ := middleware2.GetSubscriptionFromContext(c)
+			inflightUser := apiKey.User
+			if inflightUser == nil && apiKey.UserID > 0 {
+				inflightUser = &service.User{ID: apiKey.UserID}
+			}
+			var inflightErr error
+			inflightRes, inflightErr = h.openAI.billingCacheService.ReserveInflight(c.Request.Context(), inflightUser, apiKey.Group, subscription, estimatedCost)
+			if inflightErr != nil {
+				if errors.Is(inflightErr, service.ErrInsufficientBalance) {
+					imageTaskError(c, service.ErrImageTaskInsufficientBalance)
+					return
+				}
+				imageTaskError(c, service.ErrImageTaskUnavailable.WithCause(inflightErr))
+				return
+			}
+		}
+	}
+
+	taskCtx, recorder, cancel, usageCollector, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
 	if err != nil {
 		if !middleware2.RejectRequestBodyMemoryOverload(c, err) {
 			imageTaskError(c, service.ErrImageTaskUnavailable)
@@ -113,6 +175,51 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		cancel()
 		imageTaskError(c, err)
 		return
+	}
+	releaseInflightOnError = false
+	if inflightRes != nil {
+		taskCtx.Request = taskCtx.Request.WithContext(service.WithInflightReservation(taskCtx.Request.Context(), inflightRes))
+	}
+
+	// 异步落库创作记录（初始状态 processing，绝不阻塞提交响应）
+	submitTime := time.Now().UTC()
+	taskCtx.Set(asyncCreationTaskIDContextKey, task.ID)
+	taskCtx.Set("async_creation_submit_time", submitTime)
+	if h.creationService != nil {
+		rate := 1.0
+		channelFields := service.ChannelUsageFields{OriginalModel: clientReqModel}
+		if apiKey.Group != nil {
+			baseRate := apiKey.Group.RateMultiplier
+			if h.openAI != nil && h.openAI.gatewayService != nil && apiKey.GroupID != nil {
+				baseRate = h.openAI.gatewayService.ResolveUserGroupRateMultiplier(c.Request.Context(), apiKey.UserID, *apiKey.GroupID, baseRate)
+				mapping := h.openAI.gatewayService.ResolveChannelMapping(c.Request.Context(), *apiKey.GroupID, parsedReq.model)
+				channelFields = mapping.ToUsageFields(clientReqModel, "")
+			}
+			candidates := service.UsageBillingModelCandidatesForResult(channelFields, &service.OpenAIForwardResult{Model: parsedReq.model})
+			rate = service.ResolveEffectiveImageRateMultiplier(apiKey.Group, baseRate, candidates...)
+		}
+		taskCtx.Set("async_creation_api_key", apiKey)
+		taskCtx.Set("async_creation_channel_fields", channelFields)
+		taskCtx.Set("async_creation_parsed_model", parsedReq.model)
+		h.creationService.EnqueueCreate(&service.MediaCreationRecord{
+			UserID:          apiKey.UserID,
+			APIKeyID:        apiKey.ID,
+			GroupID:         apiKey.GroupID,
+			Platform:        platform,
+			MediaType:       string(service.PlatformCategoryImage),
+			Mode:            "async",
+			TaskID:          task.ID,
+			RequestedModel:  clientReqModel,
+			PromptSummary:   parsedReq.prompt,
+			Size:            parsedReq.estimate.sizeTier,
+			InputImageCount: parsedReq.inputImages,
+			OutputCount:     0,
+			Status:          service.MediaCreationStatusProcessing,
+			Progress:        10,
+			RateMultiplier:  rate,
+			CreatedAt:       submitTime,
+			UpdatedAt:       submitTime,
+		})
 	}
 
 	pollURL := imageTaskPollURL(c.Request.URL.Path, task.ID)
@@ -129,10 +236,10 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 		"poll_url":   pollURL,
 	})
 
-	go h.run(task.ID, platform, taskCtx, recorder, cancel)
+	go h.run(task.ID, platform, taskCtx, recorder, cancel, usageCollector)
 }
 
-func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
+func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKey *service.APIKey, model string, moderationBody []byte) bool {
 	if h == nil || h.openAI == nil {
 		return true
 	}
@@ -140,19 +247,6 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 	if !ok {
 		imageTaskJSONError(c, http.StatusInternalServerError, "api_error", "User context not found")
 		return false
-	}
-	model := ""
-	moderationBody := body
-	if platform == service.PlatformGrok {
-		parsed := service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body)
-		model, moderationBody = parsed.Model, parsed.ModerationBody()
-	} else if h.openAI.gatewayService != nil {
-		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
-		if err != nil {
-			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-			return false
-		}
-		model, moderationBody = parsed.Model, parsed.ModerationBody()
 	}
 	if len(moderationBody) == 0 {
 		c.Set(securityAuditCompletedContextKey, true)
@@ -194,25 +288,109 @@ func (h *AsyncImageHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, task)
 }
 
-func (h *AsyncImageHandler) validateRequest(c *gin.Context, platform string, body []byte) error {
-	if h.openAI == nil || h.openAI.gatewayService == nil {
-		return nil
+var errAsyncImageStreamingNotSupported = errors.New("streaming image requests cannot be submitted as asynchronous tasks")
+
+// asyncImageSubmitRequest 是提交请求体的单次解析结果，同时供计费估价与提交前
+// 安全审计使用，避免同一 body（multipart 图片编辑可达数 MB）被完整解析两次。
+type asyncImageSubmitRequest struct {
+	estimate       asyncImageEstimateInput
+	model          string
+	prompt         string
+	inputImages    int
+	moderationBody []byte
+}
+
+func (h *AsyncImageHandler) parseSubmitRequest(c *gin.Context, platform string, body []byte) (asyncImageSubmitRequest, error) {
+	result := asyncImageSubmitRequest{moderationBody: body}
+	if platform == service.PlatformSeedream {
+		rawPath := ""
+		if c != nil && c.Request != nil && c.Request.URL != nil {
+			rawPath = c.Request.URL.Path
+		}
+		isNativeV3 := strings.HasPrefix(rawPath, "/api/v3/") || strings.HasPrefix(rawPath, "/v3/")
+		if !isNativeV3 {
+			body = service.EnsureSeedreamDefaultModelOnOpenAICompat(c.GetHeader("Content-Type"), body)
+		}
+		parsed, err := service.ParseSeedreamRequest(c.GetHeader("Content-Type"), body)
+		if err != nil {
+			return result, err
+		}
+		if parsed.Stream {
+			return result, errAsyncImageStreamingNotSupported
+		}
+		if !isNativeV3 {
+			if err := service.AdaptSeedreamForOpenAICompat(parsed); err != nil {
+				return result, err
+			}
+		}
+		if err := service.ValidateSeedreamRequest(parsed); err != nil {
+			return result, err
+		}
+		result.model = parsed.Model
+		result.prompt = parsed.Prompt
+		result.inputImages = parsed.InputImages
+		result.moderationBody = parsed.ModerationBody
+		result.estimate = asyncImageEstimateInput{
+			model:           parsed.Model,
+			sizeTier:        parsed.Size,
+			imageCount:      parsed.ExpectedOutput,
+			inputImageCount: parsed.InputImages,
+			bodyBytes:       len(body),
+		}
+		return result, nil
+	}
+	if h.openAI == nil {
+		if asyncImageRequestStreams(c.GetHeader("Content-Type"), body) {
+			return result, errAsyncImageStreamingNotSupported
+		}
+		return result, nil
 	}
 	if platform == service.PlatformGrok {
 		parsed := service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body)
-		if strings.TrimSpace(parsed.Model) == "" {
-			return errors.New("model is required")
+		result.model = parsed.Model
+		result.prompt = parsed.Prompt
+		result.inputImages = parsed.InputImageCount()
+		result.moderationBody = parsed.ModerationBody()
+		if h.openAI.gatewayService == nil {
+			return result, nil
 		}
-		return nil
+		if strings.TrimSpace(parsed.Model) == "" {
+			return result, errors.New("model is required")
+		}
+		result.estimate = asyncImageEstimateInput{
+			model:           parsed.Model,
+			sizeTier:        parsed.SizeTier,
+			imageCount:      parsed.N,
+			inputImageCount: parsed.InputImageCount(),
+			bodyBytes:       len(body),
+		}
+		return result, nil
+	}
+	if h.openAI.gatewayService == nil {
+		if asyncImageRequestStreams(c.GetHeader("Content-Type"), body) {
+			return result, errAsyncImageStreamingNotSupported
+		}
+		return result, nil
 	}
 	parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
 	if err != nil {
-		return err
+		return result, err
 	}
 	if parsed.Stream {
-		return errors.New("streaming image requests cannot be submitted as asynchronous tasks")
+		return result, errAsyncImageStreamingNotSupported
 	}
-	return nil
+	result.model = parsed.Model
+	result.prompt = parsed.Prompt
+	result.inputImages = parsed.InputImageCount()
+	result.moderationBody = parsed.ModerationBody()
+	result.estimate = asyncImageEstimateInput{
+		model:           parsed.Model,
+		sizeTier:        parsed.SizeTier,
+		imageCount:      parsed.N,
+		inputImageCount: parsed.InputImageCount(),
+		bodyBytes:       len(body),
+	}
+	return result, nil
 }
 
 func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) {
@@ -220,15 +398,34 @@ func (h *AsyncImageHandler) executeWithGateway(platform string, c *gin.Context) 
 		imageTaskJSONError(c, http.StatusServiceUnavailable, "api_error", "image gateway is unavailable")
 		return
 	}
-	if platform == service.PlatformGrok {
+	switch platform {
+	case service.PlatformGrok:
 		h.openAI.GrokImages(c)
-		return
+	case service.PlatformSeedream:
+		h.openAI.SeedreamImages(c)
+	default:
+		h.openAI.Images(c)
 	}
-	h.openAI.Images(c)
 }
 
-func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, recorder *httptest.ResponseRecorder, cancel context.CancelFunc) {
+func (h *AsyncImageHandler) run(
+	taskID, platform string,
+	taskCtx *gin.Context,
+	recorder *httptest.ResponseRecorder,
+	cancel context.CancelFunc,
+	usageCollector *asyncImageUsageCollector,
+) {
+	var submitTime time.Time
+	if v, exists := taskCtx.Get("async_creation_submit_time"); exists {
+		if t, ok := v.(time.Time); ok {
+			submitTime = t
+		}
+	}
 	defer cancel()
+	if inflightRes := service.InflightReservationFromContext(taskCtx.Request.Context()); inflightRes != nil {
+		defer inflightRes.HandlerDone()
+	}
+	defer usageCollector.discard()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			logger.L().Error("image_task.execution_panicked", zap.String("task_id", taskID), zap.Any("panic", recovered))
@@ -251,29 +448,254 @@ func (h *AsyncImageHandler) run(taskID, platform string, taskCtx *gin.Context, r
 			h.failTask(taskID, http.StatusBadGateway, imageTaskErrorPayload("api_error", "upstream returned an invalid image response"))
 			return
 		}
-		if err := h.tasks.Complete(context.Background(), taskID, statusCode, json.RawMessage(body)); err != nil {
+		completeCtx, completeCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		finalStatus, finalResult, failReason, err := h.tasks.CompleteWithOutcome(completeCtx, taskID, statusCode, json.RawMessage(body))
+		completeCancel()
+		if err != nil {
 			logger.L().Error("image_task.complete_store_failed", zap.String("task_id", taskID), zap.Error(err))
 		}
+		now := time.Now().UTC()
+		var durPtr *int
+		if !submitTime.IsZero() {
+			ms := max(0, int(now.Sub(submitTime).Milliseconds()))
+			durPtr = &ms
+		}
+		// Fail-closed 门控：未明确确认为 completed（如对象存储上传失败迁移为 failed）时，严禁实扣用户余额。
+		if finalStatus != service.ImageTaskStatusCompleted {
+			if h.creationService != nil {
+				zeroProgress := 0
+				errMsg := strings.TrimSpace(failReason)
+				if errMsg == "" {
+					errMsg = "async image task failed"
+				}
+				h.creationService.EnqueueUpdate(service.MediaCreationUpdatePatch{
+					TaskID:       taskID,
+					Status:       service.MediaCreationStatusFailed,
+					Progress:     &zeroProgress,
+					DurationMs:   durPtr,
+					ErrorMessage: errMsg,
+					CompletedAt:  &now,
+				})
+			}
+			return
+		}
+		if len(finalResult) == 0 {
+			finalResult = body
+		}
+		if h.creationService != nil {
+			var respMeta struct {
+				Model string `json:"model"`
+			}
+			_ = json.Unmarshal(finalResult, &respMeta)
+			upstreamModel := strings.TrimSpace(respMeta.Model)
+			assets := service.ExtractMediaCreationAssetsFromResponse(finalResult, 24*time.Hour)
+			outCount := len(assets)
+			firstSize := ""
+			for _, a := range assets {
+				if sz := strings.TrimSpace(a.Size); sz != "" {
+					firstSize = sz
+					break
+				}
+			}
+			effectiveRatePtr := h.resolveAsyncTaskFinalRateMultiplier(taskCtx, upstreamModel)
+			if outCount == 0 {
+				zeroProgress := 0
+				errMsg := extractCreationZeroOutputError(finalResult)
+				h.creationService.EnqueueUpdate(service.MediaCreationUpdatePatch{
+					TaskID:         taskID,
+					Status:         service.MediaCreationStatusFailed,
+					Progress:       &zeroProgress,
+					UpstreamModel:  upstreamModel,
+					OutputCount:    &outCount,
+					Size:           firstSize,
+					DurationMs:     durPtr,
+					RateMultiplier: effectiveRatePtr,
+					ErrorMessage:   errMsg,
+					CompletedAt:    &now,
+				})
+			} else {
+				progress := 100
+				h.creationService.EnqueueUpdate(service.MediaCreationUpdatePatch{
+					TaskID:         taskID,
+					Status:         service.MediaCreationStatusSucceeded,
+					Progress:       &progress,
+					UpstreamModel:  upstreamModel,
+					OutputCount:    &outCount,
+					Size:           firstSize,
+					Assets:         assets,
+					DurationMs:     durPtr,
+					RateMultiplier: effectiveRatePtr,
+					CompletedAt:    &now,
+				})
+			}
+		}
+		h.runCollectedUsage(usageCollector)
 		return
 	}
 	h.failTask(taskID, statusCode, extractImageTaskError(body))
 }
 
-func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json.RawMessage) {
-	if err := h.tasks.Fail(context.Background(), taskID, statusCode, taskErr); err != nil {
-		logger.L().Error("image_task.failure_store_failed", zap.String("task_id", taskID), zap.Error(err))
+const asyncCreationEffectiveRateContextKey = "async_creation_effective_rate"
+
+func (h *OpenAIGatewayHandler) recordAsyncCreationEffectiveRate(
+	c *gin.Context,
+	apiKey *service.APIKey,
+	account *service.Account,
+	channelFields service.ChannelUsageFields,
+	result *service.OpenAIForwardResult,
+) {
+	if c == nil || apiKey == nil || apiKey.Group == nil || result == nil {
+		return
+	}
+	taskID, exists := c.Get(asyncCreationTaskIDContextKey)
+	if !exists {
+		return
+	}
+	if s, ok := taskID.(string); !ok || strings.TrimSpace(s) == "" {
+		return
+	}
+	var rate float64
+	if h != nil && h.gatewayService != nil {
+		rateCtx, rateCancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), 2*time.Second)
+		defer rateCancel()
+		rate = h.gatewayService.ResolveImageUsageRateMultiplier(rateCtx, apiKey, account, channelFields, result)
+	} else {
+		candidates := service.UsageBillingModelCandidatesForResult(channelFields, result)
+		rate = service.ResolveEffectiveImageRateMultiplier(apiKey.Group, apiKey.Group.RateMultiplier, candidates...)
+	}
+	c.Set(asyncCreationEffectiveRateContextKey, rate)
+}
+
+func (h *AsyncImageHandler) resolveAsyncTaskFinalRateMultiplier(taskCtx *gin.Context, upstreamModel string) *float64 {
+	if taskCtx == nil {
+		return nil
+	}
+	if rawRate, exists := taskCtx.Get(asyncCreationEffectiveRateContextKey); exists {
+		if r, ok := rawRate.(float64); ok {
+			return &r
+		}
+	}
+	if upstreamModel == "" {
+		return nil
+	}
+	savedKey, ok := taskCtx.Get("async_creation_api_key")
+	if !ok {
+		return nil
+	}
+	ak, ok := savedKey.(*service.APIKey)
+	if !ok || ak == nil || ak.Group == nil {
+		return nil
+	}
+	var fields service.ChannelUsageFields
+	if savedFields, ok := taskCtx.Get("async_creation_channel_fields"); ok {
+		fields, _ = savedFields.(service.ChannelUsageFields)
+	}
+	var parsedModel string
+	if savedModel, ok := taskCtx.Get("async_creation_parsed_model"); ok {
+		parsedModel, _ = savedModel.(string)
+	}
+	fwdRes := &service.OpenAIForwardResult{Model: parsedModel, UpstreamModel: upstreamModel}
+	var resolvedRate float64
+	if h != nil && h.openAI != nil && h.openAI.gatewayService != nil {
+		rateCtx, rateCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resolvedRate = h.openAI.gatewayService.ResolveImageUsageRateMultiplier(rateCtx, ak, nil, fields, fwdRes)
+		rateCancel()
+	} else {
+		candidates := service.UsageBillingModelCandidatesForResult(fields, fwdRes)
+		resolvedRate = service.ResolveEffectiveImageRateMultiplier(ak.Group, ak.Group.RateMultiplier, candidates...)
+	}
+	return &resolvedRate
+}
+
+func extractCreationZeroOutputError(raw json.RawMessage) string {
+	var payload struct {
+		Data []struct {
+			Error struct {
+				Message string `json:"message"`
+				Code    string `json:"code"`
+			} `json:"error"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err == nil {
+		for _, item := range payload.Data {
+			if msg := strings.TrimSpace(item.Error.Message); msg != "" {
+				return msg
+			}
+			if code := strings.TrimSpace(item.Error.Code); code != "" {
+				return code
+			}
+		}
+	}
+	return "upstream returned 0 generated images"
+}
+
+func (h *AsyncImageHandler) estimateRequestCost(ctx context.Context, apiKey *service.APIKey, input asyncImageEstimateInput) (float64, error) {
+	if h == nil || h.openAI == nil || h.openAI.gatewayService == nil {
+		return 0, errors.New("image gateway is unavailable")
+	}
+	return h.openAI.gatewayService.EstimateAsyncImageCostWithRequest(ctx, apiKey, service.AsyncImageEstimateParams{
+		Model:           input.model,
+		OriginalModel:   input.originalModel,
+		SizeTier:        input.sizeTier,
+		ImageCount:      input.imageCount,
+		InputImageCount: input.inputImageCount,
+		BodyBytes:       input.bodyBytes,
+	})
+}
+
+func (h *AsyncImageHandler) requiresBalanceAdmission(apiKey *service.APIKey) bool {
+	if h != nil && h.openAI != nil && h.openAI.cfg != nil && h.openAI.cfg.RunMode == config.RunModeSimple {
+		return false
+	}
+	return apiKey == nil || apiKey.Group == nil || !apiKey.Group.IsSubscriptionType()
+}
+
+func (h *AsyncImageHandler) runCollectedUsage(collector *asyncImageUsageCollector) {
+	if collector == nil {
+		return
+	}
+	for _, task := range collector.takeTasks() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					logger.L().Error("image_task.usage_record_panicked", zap.Any("panic", recovered))
+				}
+			}()
+			task(ctx)
+		}()
+		cancel()
 	}
 }
 
-func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc, error) {
+func (h *AsyncImageHandler) failTask(taskID string, statusCode int, taskErr json.RawMessage) {
+	if err := h.tasks.Fail(context.Background(), taskID, statusCode, taskErr); err != nil {
+		logger.L().Error("image_task.failure_store_failed", zap.String("task_id", taskID), zap.Error(err))
+		return
+	}
+	if h.creationService != nil {
+		now := time.Now().UTC()
+		progress := 0
+		h.creationService.EnqueueUpdate(service.MediaCreationUpdatePatch{
+			TaskID:       taskID,
+			Status:       service.MediaCreationStatusFailed,
+			Progress:     &progress,
+			ErrorMessage: strings.TrimSpace(string(taskErr)),
+			CompletedAt:  &now,
+		})
+	}
+}
+
+func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Duration) (*gin.Context, *httptest.ResponseRecorder, context.CancelFunc, *asyncImageUsageCollector, error) {
 	// The task keeps body after Submit returns and the ingress reservation is
 	// released, so it holds the body, and whatever it buffers, on its own one.
 	retained, releaseBody, err := pkghttputil.DetachRequestBodyMemory(c.Request.Context(), int64(len(body)))
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	base := context.WithoutCancel(retained)
 	executionCtx, cancelExecution := context.WithTimeout(base, timeoutDuration)
+	executionCtx, usageCollector := withAsyncImageUsageCollector(executionCtx)
 	cancel := func() {
 		cancelExecution()
 		releaseBody()
@@ -291,7 +713,7 @@ func newAsyncImageContext(c *gin.Context, body []byte, timeoutDuration time.Dura
 	recorderCtx, _ := gin.CreateTestContext(recorder)
 	taskCtx.Writer = recorderCtx.Writer
 	taskCtx.Request = request
-	return taskCtx, recorder, cancel, nil
+	return taskCtx, recorder, cancel, usageCollector, nil
 }
 
 func asyncImageRequestStreams(contentType string, body []byte) bool {

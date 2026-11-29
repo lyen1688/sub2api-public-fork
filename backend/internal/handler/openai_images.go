@@ -144,7 +144,19 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	}
 
 	// 余额模式在途预留（与计费同口径估算；计费任务扣减余额缓存后才释放）。
-	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, service.InflightEstimateRequest{Model: routingModel, BodyBytes: len(body), Kind: service.InflightEstimateImage, Units: parsed.N})
+	explicitSizeTier := ""
+	if service.IsExplicitImageSizeHint(parsed.Size) {
+		explicitSizeTier = parsed.Size
+	}
+	inflightDone, inflightErr := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, service.InflightEstimateRequest{
+		Model:           routingModel,
+		OriginalModel:   clientRequestModel,
+		BodyBytes:       len(body),
+		Kind:            service.InflightEstimateImage,
+		Units:           parsed.N,
+		InputImageCount: parsed.InputImageCount(),
+		SizeTier:        explicitSizeTier,
+	})
 	if inflightErr != nil {
 		status, code, message, retryAfter := billingErrorDetails(inflightErr)
 		if retryAfter > 0 {
@@ -409,8 +421,14 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if result != nil {
 			upstreamModel = result.UpstreamModel
 		}
+		if result != nil && result.ImageEndpoint && result.ImageCount <= 0 &&
+			result.Usage.InputTokens <= 0 && result.Usage.OutputTokens <= 0 &&
+			result.Usage.ImageInputTokens <= 0 && result.Usage.ImageOutputTokens <= 0 {
+			return
+		}
 		sessionID := service.ExtractClientSessionID(c)
 		channelUsageFields := clientRequestedUsageFields(c, channelMapping, requestModel, upstreamModel)
+		h.recordAsyncCreationEffectiveRate(c, apiKey, account, channelUsageFields, result)
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
 				Result:             result,

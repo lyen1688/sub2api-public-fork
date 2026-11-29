@@ -91,13 +91,14 @@ type APIKey struct {
 }
 
 type Group struct {
-	ID             int64   `json:"id"`
-	Name           string  `json:"name"`
-	Description    string  `json:"description"`
-	Platform       string  `json:"platform"`
-	RateMultiplier float64 `json:"rate_multiplier"`
-	IsExclusive    bool    `json:"is_exclusive"`
-	Status         string  `json:"status"`
+	ID                   int64              `json:"id"`
+	Name                 string             `json:"name"`
+	Description          string             `json:"description"`
+	Platform             string             `json:"platform"`
+	RateMultiplier       float64            `json:"rate_multiplier"`
+	ModelRateMultipliers map[string]float64 `json:"model_rate_multipliers,omitempty"`
+	IsExclusive          bool               `json:"is_exclusive"`
+	Status               string             `json:"status"`
 
 	// I18n 名称与描述的各语言译文。只有管理端输出；用户侧接口经 Localized 把
 	// name/description 换成请求语言的版本后清空本字段。

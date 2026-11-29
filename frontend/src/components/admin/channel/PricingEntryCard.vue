@@ -90,6 +90,20 @@
               @update:modelValue="emit('update', {
                 ...entry,
                 billing_mode: $event as BillingMode,
+                input_price: null,
+                output_price: null,
+                cache_write_price: null,
+                cache_write_1h_price: null,
+                cache_write_12h_price: null,
+                cache_read_price: null,
+                image_input_price: null,
+                image_output_price: null,
+                per_request_price: null,
+                per_input_image_price: null,
+                free_input_image_count: null,
+                fast_multiplier: null,
+                flex_multiplier: null,
+                ultrafast_multiplier: null,
                 intervals: [],
                 time_pricing: { ...entry.time_pricing, periods: [] },
               })"
@@ -237,25 +251,48 @@
 
         <!-- Image/video mode -->
         <div v-else-if="entry.billing_mode === 'image' || entry.billing_mode === 'video'">
-          <!-- Default image price (per-request, same as per_request mode) -->
-          <label class="mt-3 block text-xs font-medium text-gray-500 dark:text-gray-400">
-            {{ entry.billing_mode === 'video' ? t('admin.channels.form.defaultVideoPrice') : t('admin.channels.form.defaultImagePrice') }}
-            <span class="ml-1 font-normal text-gray-400">$</span>
-          </label>
-          <div class="mt-1 w-48">
-            <input :value="entry.per_request_price" @input="emitField('per_request_price', ($event.target as HTMLInputElement).value)"
-              type="number" step="any" min="0" class="input text-sm" :placeholder="t('admin.channels.form.pricePlaceholder')" />
+          <div class="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div>
+              <label class="text-xs font-medium text-gray-500 dark:text-gray-400">
+                {{ entry.billing_mode === 'video' ? t('admin.channels.form.defaultVideoPrice') : t('admin.channels.form.defaultImagePrice') }} ($)
+              </label>
+              <input :value="entry.per_request_price" @input="emitField('per_request_price', ($event.target as HTMLInputElement).value)"
+                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('admin.channels.form.pricePlaceholder')" />
+            </div>
+            <div v-if="entry.billing_mode === 'image'">
+              <label class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('mediaAdmin.pricing.perInputImagePrice') }}</label>
+              <input :value="entry.per_input_image_price" @input="emitField('per_input_image_price', ($event.target as HTMLInputElement).value)"
+                type="number" step="any" min="0" class="input mt-0.5 text-sm" :placeholder="t('mediaAdmin.pricing.perInputImagePlaceholder')" />
+            </div>
+            <div v-if="entry.billing_mode === 'image'">
+              <label class="text-xs font-medium text-gray-500 dark:text-gray-400">{{ t('mediaAdmin.pricing.freeInputImageCount') }}</label>
+              <input :value="entry.free_input_image_count" @input="emitField('free_input_image_count', ($event.target as HTMLInputElement).value)"
+                type="number" step="1" min="0" class="input mt-0.5 text-sm" placeholder="0" />
+            </div>
           </div>
 
           <!-- Image tiers -->
-          <div class="mt-3 flex items-center justify-between">
+          <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
             <label class="text-xs font-medium text-gray-500 dark:text-gray-400">
               {{ entry.billing_mode === 'video' ? t('admin.channels.form.videoTiers') : t('admin.channels.form.imageTiers') }}
             </label>
-            <button type="button" @click="addMediaTier" class="text-xs text-primary-600 hover:text-primary-700">
-              + {{ t('admin.channels.form.addTier') }}
-            </button>
+            <div class="flex items-center gap-3">
+              <button
+                v-if="entry.billing_mode === 'image' && platform === 'seedream'"
+                type="button"
+                @click="applySeedream55OfficialPreset"
+                class="text-xs font-medium text-fuchsia-600 hover:text-fuchsia-700 dark:text-fuchsia-400 dark:hover:text-fuchsia-300"
+              >
+                {{ t('mediaAdmin.pricing.applySeedreamPreset') }}
+              </button>
+              <button type="button" @click="addMediaTier" class="text-xs text-primary-600 hover:text-primary-700">
+                + {{ t('admin.channels.form.addTier') }}
+              </button>
+            </div>
           </div>
+          <p v-if="entry.billing_mode === 'image'" class="mt-1 text-[11px] text-gray-400">
+            {{ t('mediaAdmin.pricing.pixelTierHint') }}
+          </p>
           <div v-if="entry.intervals && entry.intervals.length > 0" class="mt-2 space-y-2">
             <IntervalRow
               v-for="(iv, idx) in entry.intervals"
@@ -392,9 +429,45 @@ function addInterval() {
 
 function addMediaTier() {
   const intervals = [...(props.entry.intervals || [])]
+  if (props.entry.billing_mode === 'image' && props.platform === 'seedream') {
+    const seedreamPresets: Array<{ label: string; min: number; max: number | null }> = [
+      { label: '1K', min: 0, max: 1400000 },
+      { label: '1.5K', min: 1400000, max: 2610000 },
+      { label: '2K', min: 2610000, max: 4630000 },
+      { label: '3K', min: 4630000, max: null },
+    ]
+    const preset = seedreamPresets[intervals.length]
+    let nextMin = preset?.min ?? 0
+    let nextMax = preset ? preset.max : null
+    if (!preset && intervals.length > 0) {
+      const last = intervals[intervals.length - 1]
+      if (last.max_tokens == null) {
+        const fallbackCap = Math.max(8300000, (last.min_tokens || 0) + 1000000)
+        intervals[intervals.length - 1] = { ...last, max_tokens: fallbackCap }
+        nextMin = fallbackCap
+      } else {
+        nextMin = last.max_tokens
+      }
+      nextMax = null
+    }
+    intervals.push({
+      min_tokens: nextMin,
+      max_tokens: nextMax,
+      tier_label: preset?.label ?? '4K',
+      input_price: null, output_price: null, cache_write_price: null,
+      cache_write_1h_price: null,
+      cache_write_12h_price: null,
+      cache_read_price: null, per_request_price: null,
+      input_multiplier: null, output_multiplier: null,
+      cache_write_multiplier: null, cache_read_multiplier: null,
+      sort_order: intervals.length
+    })
+    emit('update', { ...props.entry, intervals })
+    return
+  }
   const labels = props.entry.billing_mode === 'video'
     ? ['480p', '720p', '1080p']
-    : ['1K', '2K', '4K', 'HD']
+    : ['1K', '2K', '4K']
   intervals.push({
     min_tokens: 0, max_tokens: null, tier_label: labels[intervals.length] || '',
     input_price: null, output_price: null, cache_write_price: null,
@@ -406,6 +479,34 @@ function addMediaTier() {
     sort_order: intervals.length
   })
   emit('update', { ...props.entry, intervals })
+}
+
+function applySeedream55OfficialPreset() {
+  const emptyIntervalBase = {
+    input_price: null,
+    output_price: null,
+    cache_write_price: null,
+    cache_write_1h_price: null,
+    cache_write_12h_price: null,
+    cache_read_price: null,
+    input_multiplier: null,
+    output_multiplier: null,
+    cache_write_multiplier: null,
+    cache_read_multiplier: null,
+  }
+  emit('update', {
+    ...props.entry,
+    billing_mode: 'image',
+    per_request_price: '0.23',
+    per_input_image_price: '0.05',
+    free_input_image_count: 0,
+    intervals: [
+      { ...emptyIntervalBase, tier_label: '1K', min_tokens: 0, max_tokens: 1400000, per_request_price: '0.13', sort_order: 0 },
+      { ...emptyIntervalBase, tier_label: '1.5K', min_tokens: 1400000, max_tokens: 2610000, per_request_price: '0.18', sort_order: 1 },
+      { ...emptyIntervalBase, tier_label: '2K', min_tokens: 2610000, max_tokens: 4630000, per_request_price: '0.23', sort_order: 2 },
+      { ...emptyIntervalBase, tier_label: '3K', min_tokens: 4630000, max_tokens: null, per_request_price: '0.52', sort_order: 3 },
+    ],
+  })
 }
 
 function updateInterval(idx: number, updated: IntervalFormEntry) {

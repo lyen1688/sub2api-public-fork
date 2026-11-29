@@ -203,10 +203,14 @@ func ProvideHandlers(
 	modelPlazaHandler *ModelPlazaHandler,
 	asyncImageHandler *AsyncImageHandler,
 	batchImageHandler *BatchImageHandler,
+	creationRecordHandler *CreationRecordHandler,
+	creationService *service.MediaCreationService,
 	_ *service.IdempotencyCoordinator,
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 ) *Handlers {
+	openaiGatewayHandler.SetCreationService(creationService)
+	asyncImageHandler.SetCreationService(creationService)
 	return &Handlers{
 		Auth:             authHandler,
 		User:             userHandler,
@@ -230,6 +234,7 @@ func ProvideHandlers(
 		ModelPlaza:       modelPlazaHandler,
 		AsyncImage:       asyncImageHandler,
 		BatchImage:       batchImageHandler,
+		CreationRecord:   creationRecordHandler,
 	}
 }
 
@@ -257,6 +262,7 @@ var ProviderSet = wire.NewSet(
 	NewModelPlazaHandler,
 	NewAsyncImageHandler,
 	ProvideBatchImageHandler,
+	NewCreationRecordHandler,
 
 	// Admin handlers
 	admin.NewDashboardHandler,

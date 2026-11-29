@@ -32,6 +32,7 @@ func NewS3ImageStorage(ctx context.Context, cfg *config.ImageStorageConfig) (*S3
 		AccessKeyID:     cfg.AccessKeyID,
 		SecretAccessKey: cfg.SecretAccessKey,
 		ForcePathStyle:  cfg.ForcePathStyle,
+		RequestTimeout:  90 * time.Second,
 	})
 	if err != nil {
 		return nil, err
